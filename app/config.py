@@ -71,6 +71,29 @@ class Settings(BaseSettings):
     qr_scans_per_day: int = 5
 
     @property
+    def site_url(self) -> str | None:
+        """Адрес сайта магазина (каталог, размеры, доставка) — для бота и AI."""
+        return f"https://{self.domain}" if self.domain else None
+
+    def shop_links(self) -> str:
+        """Где ещё найти магазин — строки для промптов AI (консультант и помощник владельца)."""
+        lines = []
+        if site := self.site_url:
+            lines += [
+                f"- Сайт: {site} — каталог с фото и ценами, кнопки «Купить на Wildberries»",
+                f"  - таблицы размеров: {site}/sizes; доставка и оплата: {site}/delivery; "
+                f"обмен и возврат: {site}/returns; о бренде: {site}/about; контакты: {site}/contacts",
+                f"  - страница товара: {site}/product/<номер товара #>",
+            ]
+        if self.shop_url:
+            lines.append(f"- Все товары на Wildberries: {self.shop_url}")
+        if self.channel_url:
+            lines.append(f"- Telegram-канал: {self.channel_url}")
+        if self.instagram_url:
+            lines.append(f"- Instagram: {self.instagram_url}")
+        return "\n".join(lines) or "—"
+
+    @property
     def instagram_enabled(self) -> bool:
         return bool(self.instagram_account_id and self.instagram_access_token)
 

@@ -48,7 +48,11 @@ SYSTEM_PROMPT = """Ты — помощник владельца магазина
 - Черновики готовятся в фоне и приходят владельцу отдельными сообщениями с кнопками — так и скажи, текст за AI не пересказывай.
 - Ничего не выдумывай: цифры и факты бери только из инструментов.
 - Если просьба непонятна или инструментами её не сделать — коротко скажи, что умеешь.
-- Отвечай коротко, по-русски, обычным текстом без Markdown. Эмодзи — в меру."""
+- Отвечай коротко, по-русски, обычным текстом без Markdown. Эмодзи — в меру.
+- Сайт, соцсети и Wildberries магазина — ниже: давай эти ссылки, если владелец о них спрашивает.
+
+Ресурсы магазина:
+{links}"""
 
 
 def _tool(name: str, description: str, properties: dict[str, Any]) -> dict[str, Any]:
@@ -202,7 +206,7 @@ async def reply(session: AsyncSession, bot: Bot, admin_id: int, text: str) -> st
     # Прошлые реплики — только текстом; текущий ход с инструментами дописывается целиком, как вернул API
     messages: list[dict[str, Any]] = [*history, {"role": "user", "content": text}]
     now = format_local(utcnow(), "%d.%m.%Y %H:%M")
-    system = SYSTEM_PROMPT.format(shop=_shop()) + f"\n\nСейчас {now} ({local_tz()})."
+    system = SYSTEM_PROMPT.format(shop=_shop(), links=get_settings().shop_links()) + f"\n\nСейчас {now} ({local_tz()})."
 
     answer = ""
     for _ in range(MAX_STEPS):

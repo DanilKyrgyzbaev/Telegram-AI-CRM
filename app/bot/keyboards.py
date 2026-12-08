@@ -64,8 +64,13 @@ def subscribe_rows() -> list[list[InlineKeyboardButton]]:
     return rows
 
 
+def site_rows() -> list[list[InlineKeyboardButton]]:
+    url = get_settings().site_url
+    return [[InlineKeyboardButton(text="🌐 Наш сайт", url=url)]] if url else []
+
+
 def subscribe_keyboard() -> InlineKeyboardMarkup | None:
-    rows = catalog_rows() + subscribe_rows()
+    rows = catalog_rows() + site_rows() + subscribe_rows()
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
