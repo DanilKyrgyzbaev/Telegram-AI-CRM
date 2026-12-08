@@ -41,14 +41,23 @@ _tasks: set[asyncio.Task] = set()
 
 
 def post_keyboard(post: ChannelPost) -> InlineKeyboardMarkup | None:
-    """Кнопки под постом в канале: товар на WB и все товары магазина."""
+    """Кнопки под постом в канале: товар на WB, все товары магазина, сайт и Instagram."""
+    settings = get_settings()
     rows = []
     if post.product and post.product.wb_url:
         rows.append([InlineKeyboardButton(text="🛒 Смотреть на Wildberries", url=post.product.wb_url)])
-    if shop_url := get_settings().shop_url:
-        rows.append([InlineKeyboardButton(text="🛍 Все товары магазина", url=shop_url)])
-    if instagram_url := get_settings().instagram_url:
-        rows.append([InlineKeyboardButton(text="📸 Мы в Instagram", url=instagram_url)])
+    if settings.shop_url:
+        rows.append([InlineKeyboardButton(text="🛍 Все товары магазина", url=settings.shop_url)])
+    # Сайт и Instagram — в одну строку, чтобы кнопки не растягивали пост
+    last = []
+    if site := settings.site_url:
+        # Пост про товар ведёт на его страницу на сайте (фото, состав, размеры), иначе — на главную
+        url = f"{site}/product/{post.product.id}" if post.product and post.product.is_active else site
+        last.append(InlineKeyboardButton(text="🌐 Наш сайт", url=url))
+    if settings.instagram_url:
+        last.append(InlineKeyboardButton(text="📸 Instagram", url=settings.instagram_url))
+    if last:
+        rows.append(last)
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
