@@ -99,10 +99,14 @@ async def _task(post: ChannelPost) -> str:
         return task
     if post.rubric in RUBRICS and post.product and RUBRICS[post.rubric][1]:
         p = post.product
-        return RUBRICS[post.rubric][1].format(
+        task = RUBRICS[post.rubric][1].format(
             name=p.name, category=p.category or "без категории", price=p.price, description=p.description,
             month=MONTHS[utcnow().month - 1],
         )
+        # Владелец попросил переписать черновик рубрики с пожеланием
+        if post.topic.strip():
+            task += f"\nПожелание владельца: {post.topic.strip()}"
+        return task
     if post.topic.strip():
         task = post.topic.strip()
         if post.product:

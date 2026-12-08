@@ -1,0 +1,245 @@
+"""AI-помощник владельца: понимает просьбы админа обычными словами и делает их инструментами CRM.
+
+«Сделай пост про тёплые брюки», «запили рилс по худи», «что у нас по плану» — помощник сам решает,
+какие инструменты вызвать. Публикует он только по прямой просьбе; обычно готовит черновики, которые
+приходят админу с кнопками «Опубликовать / Переписать / Удалить».
+"""
+
+import asyncio
+import json
+import logging
+from typing import Any
+
+import anthropic
+from aiogram import Bot
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.ai.manager import client
+from app.config import get_settings
+from app.models import ChannelPost, Product
+from app.services import dashboard
+from app.services.broadcasts import format_local, local_tz, utcnow
+from app.services.channel_posts import KIND_LABELS, STATUS_LABELS, start_generation
+from app.services.content_plan import create_daily_drafts, products_by_freshness
+from app.services.promo import current_promo, format_expires
+
+logger = logging.getLogger(__name__)
+
+# Сколько прошлых реплик (вопрос + ответ) помнит помощник и сколько шагов с инструментами делает за раз
+HISTORY_TURNS = 8
+MAX_STEPS = 8
+FALLBACK = "Не получилось разобраться с просьбой — попробуйте сформулировать иначе или используйте /post, /reel, /plan."
+
+SYSTEM_PROMPT = """Ты — помощник владельца магазина одежды{shop} в его Telegram-боте. С тобой пишет сам владелец (админ),
+а не покупатель. Он пишет как угодно, с опечатками и сокращениями — пойми, чего он хочет, и сделай это инструментами.
+
+Что умеешь:
+- готовить черновики: пост в Telegram-канал и Instagram (create_post), сторис для Instagram (create_story),
+  видео Reels (create_reel), черновики на сегодня по контент-плану (prepare_today_plan);
+- переписать черновик с пожеланием (rewrite_post), показать последние посты и черновики (list_posts);
+- найти товары и их номера (find_products), показать статистику CRM (stats);
+- опубликовать готовый черновик (publish_post) — ТОЛЬКО если владелец прямо просит опубликовать/выложить конкретный пост.
+
+Правила:
+- «Пост в телеграм», «пост в инсту», «напиши пост» — это create_post: пост всегда выходит и в канал, и в Instagram.
+- Если товар назван словами («худи», «брюки палаццо»), сначала найди его через find_products и передай номер.
+  Если подходит несколько — возьми самый подходящий; если товар не важен — передай 0, система выберет сама.
+- Черновики готовятся в фоне и приходят владельцу отдельными сообщениями с кнопками — так и скажи, текст за AI не пересказывай.
+- Ничего не выдумывай: цифры и факты бери только из инструментов.
+- Если просьба непонятна или инструментами её не сделать — коротко скажи, что умеешь.
+- Отвечай коротко, по-русски, обычным текстом без Markdown. Эмодзи — в меру."""
+
+
+def _tool(name: str, description: str, properties: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": name,
+        "description": description,
+        "strict": True,
+        "input_schema": {
+            "type": "object",
+            "properties": properties,
+            "required": list(properties),
+            "additionalProperties": False,
+        },
+    }
+
+
+PRODUCT_ID = {"type": "integer", "description": "Номер товара (#) из find_products; 0 — выбрать автоматически"}
+POST_ID = {"type": "integer", "description": "Номер поста (#)"}
+
+TOOLS = [
+    _tool("find_products", "Ищет товары каталога по словам в названии или категории. Пустой запрос — весь каталог.",
+          {"query": {"type": "string"}}),
+    _tool("create_post", "Черновик поста в Telegram-канал и Instagram: AI напишет текст по заданию.",
+          {"task": {"type": "string", "description": "О чём пост, своими словами владельца"}, "product_id": PRODUCT_ID}),
+    _tool("create_story", "Черновик сторис для Instagram (картинка с фото товара, текстом и ценой).",
+          {"product_id": PRODUCT_ID}),
+    _tool("create_reel", "Черновик видео Reels (12 с) из фото товара с плашками от AI — для Instagram и канала.",
+          {"product_id": PRODUCT_ID, "wish": {"type": "string", "description": "Пожелание к сценарию или пустая строка"}}),
+    _tool("prepare_today_plan", "Готовит черновики на сегодня по контент-плану (пост, сторис, Reels).", {}),
+    _tool("list_posts", "Последние посты, сторис и Reels: номер, тип, статус, о чём, когда.",
+          {"limit": {"type": "integer", "description": "Сколько показать, 1–20"}}),
+    _tool("rewrite_post", "AI заново пишет черновик (или пост с ошибкой) с учётом пожелания.",
+          {"post_id": POST_ID, "wish": {"type": "string", "description": "Что изменить или пустая строка"}}),
+    _tool("publish_post", "Публикует черновик сейчас (канал, Instagram). Только по прямой просьбе владельца.",
+          {"post_id": POST_ID}),
+    _tool("stats", "Статистика CRM: новые клиенты, сообщения, сканы QR, посты, промокод.", {}),
+]
+
+# История переписки с каждым админом (только текст: вопросы и итоговые ответы), живёт до перезапуска бота
+_history: dict[int, list[dict[str, str]]] = {}
+# Ссылки на фоновые задачи, чтобы сборщик мусора не остановил их раньше времени
+_tasks: set[asyncio.Task] = set()
+
+
+def _shop() -> str:
+    shop = get_settings().shop_name
+    return f" {shop}" if shop else ""
+
+
+async def _product(session: AsyncSession, product_id: int) -> Product | None:
+    """Товар по номеру; 0 — тот, о котором дольше всего не писали."""
+    if product_id:
+        product = await session.get(Product, product_id)
+        return product if product and product.is_active and product.wb_article else None
+    products = await products_by_freshness(session)
+    return products[0] if products else None
+
+
+async def _new_post(session: AsyncSession, **fields) -> ChannelPost:
+    post = ChannelPost(status="generating", **fields)
+    session.add(post)
+    await session.commit()
+    start_generation(post.id)
+    return post
+
+
+async def _run_tool(name: str, args: dict[str, Any], session: AsyncSession, bot: Bot) -> str:
+    if name == "find_products":
+        words = [w for w in args["query"].lower().split() if len(w) > 2]
+        query = select(Product).where(Product.is_active).order_by(Product.id)
+        if words:
+            query = query.where(or_(*(Product.name.ilike(f"%{w[:6]}%") | Product.category.ilike(f"%{w[:6]}%")
+                                      for w in words)))
+        products = list(await session.scalars(query.limit(30)))
+        if not products:
+            return "Ничего не нашлось."
+        return "\n".join(f"#{p.id} {p.name} [{p.category}] — {p.price:.0f} ₽" for p in products)
+
+    if name in ("create_post", "create_story", "create_reel"):
+        product = await _product(session, args["product_id"])
+        if name == "create_post":
+            if args["product_id"] and product is None:
+                return f"Товара #{args['product_id']} нет в каталоге."
+            post = await _new_post(session, topic=args["task"], product_id=product.id if args["product_id"] else None)
+        elif product is None:
+            return "Нет подходящего товара с артикулом WB."
+        elif name == "create_story":
+            post = await _new_post(session, kind="story", product_id=product.id)
+        else:
+            post = await _new_post(session, kind="reel", product_id=product.id, topic=args["wish"])
+        about = f" про «{product.name}»" if product and (name != "create_post" or args["product_id"]) else ""
+        return f"Готовлю {KIND_LABELS[post.kind]} #{post.id}{about}; черновик придёт владельцу через 10–90 секунд."
+
+    if name == "prepare_today_plan":
+        task = asyncio.create_task(create_daily_drafts(bot))
+        _tasks.add(task)
+        task.add_done_callback(_tasks.discard)
+        return "Запущено: черновики на сегодня придут владельцу в течение пары минут."
+
+    if name == "list_posts":
+        limit = max(1, min(args["limit"], 20))
+        posts = await session.scalars(select(ChannelPost).order_by(ChannelPost.id.desc()).limit(limit))
+        lines = []
+        for p in posts:
+            moment = p.published_at or p.scheduled_at or p.planned_at or p.created_at
+            about = p.topic or (p.product.name if p.product else "") or "—"
+            lines.append(f"#{p.id} {KIND_LABELS.get(p.kind, p.kind)}, {STATUS_LABELS.get(p.status, p.status)}, "
+                         f"{format_local(moment, '%d.%m %H:%M')}: {about[:80]}")
+        return "\n".join(lines) or "Постов пока нет."
+
+    if name in ("rewrite_post", "publish_post"):
+        post = await session.get(ChannelPost, args["post_id"])
+        if post is None:
+            return f"Поста #{args['post_id']} нет."
+        if post.status not in ("draft", "failed"):
+            return f"{KIND_LABELS[post.kind]} #{post.id} сейчас «{STATUS_LABELS.get(post.status, post.status)}» — это уже нельзя."
+        if name == "rewrite_post":
+            if args["wish"].strip():
+                post.topic = args["wish"].strip()
+            post.status = "generating"
+            await session.commit()
+            start_generation(post.id)
+            return f"Переписываю #{post.id}; новый черновик придёт владельцу."
+        if not post.text:
+            return f"У #{post.id} ещё нет текста."
+        # Публикует планировщик бота в течение 30 секунд и присылает итог владельцу
+        post.status, post.scheduled_at = "scheduled", utcnow()
+        await session.commit()
+        return f"#{post.id} поставлен на публикацию — выйдет в течение минуты, итог придёт сообщением."
+
+    if name == "stats":
+        d = await dashboard.build(session)
+        promo = await current_promo(session)
+        sources = ", ".join(f"{label}: {count}" for label, count in d.sources_week) or "—"
+        return (
+            f"Новые клиенты: сегодня {d.new_clients_today}, за 7 дней {d.new_clients_week} (источники: {sources}).\n"
+            f"Сообщений клиентов сегодня: {d.client_messages_today}, ответов AI: {d.ai_replies_today}.\n"
+            f"Сканов QR: сегодня {d.qr_scans_today}, за 7 дней {d.qr_scans_week}.\n"
+            f"Опубликовано за 7 дней: {d.published_week}. Черновиков ждут решения: {len(d.drafts)}, "
+            f"с ошибкой: {len(d.failed)}, запланировано: {len(d.scheduled)}.\n"
+            f"Промокод: {f'{promo.code} −{promo.percent}% до {format_expires(promo)}' if promo else 'нет действующего'}."
+            + (f"\nПредупреждения: {'; '.join(d.warnings)}" if d.warnings else "")
+        )
+
+    return f"Неизвестный инструмент {name}."
+
+
+async def reply(session: AsyncSession, bot: Bot, admin_id: int, text: str) -> str:
+    """Ответ помощника владельцу. Действия (черновики и т. п.) выполняются по ходу."""
+    history = _history.setdefault(admin_id, [])
+    # Прошлые реплики — только текстом; текущий ход с инструментами дописывается целиком, как вернул API
+    messages: list[dict[str, Any]] = [*history, {"role": "user", "content": text}]
+    now = format_local(utcnow(), "%d.%m.%Y %H:%M")
+    system = SYSTEM_PROMPT.format(shop=_shop()) + f"\n\nСейчас {now} ({local_tz()})."
+
+    answer = ""
+    for _ in range(MAX_STEPS):
+        try:
+            response = await client.beta.messages.create(
+                model=get_settings().ai_model,
+                max_tokens=4096,
+                output_config={"effort": "low"},
+                # При отказе модели запрос автоматически повторяется на резервной модели
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
+                system=system,
+                tools=TOOLS,
+                messages=messages,
+            )
+        except anthropic.APIError:
+            logger.exception("Claude API error in owner assistant")
+            return FALLBACK
+        if response.stop_reason == "refusal":
+            return FALLBACK
+        answer = "".join(b.text for b in response.content if b.type == "text").strip()
+        if response.stop_reason != "tool_use":
+            break
+        messages.append({"role": "assistant", "content": response.content})
+        results = []
+        for block in response.content:
+            if block.type != "tool_use":
+                continue
+            try:
+                output, is_error = await _run_tool(block.name, block.input, session, bot), False
+            except Exception:
+                logger.exception("Owner tool %s failed", block.name)
+                output, is_error = "Инструмент упал с ошибкой — попробуйте ещё раз.", True
+            results.append({"type": "tool_result", "tool_use_id": block.id, "content": output, "is_error": is_error})
+        messages.append({"role": "user", "content": results})
+
+    answer = answer or "Готово."
+    history += [{"role": "user", "content": text}, {"role": "assistant", "content": answer}]
+    del history[: max(0, len(history) - 2 * HISTORY_TURNS)]
+    return answer
