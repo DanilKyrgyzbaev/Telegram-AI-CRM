@@ -4,10 +4,10 @@ from aiogram.types import CallbackQuery, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.models import ChannelPost
+from app.models import ChannelPost, Product
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import describe, publish_and_report, start_generation
-from app.services.content_plan import create_daily_drafts
+from app.services.content_plan import create_daily_drafts, products_by_freshness
 
 router = Router()
 # Все хендлеры этого роутера — только для админов
@@ -30,6 +30,31 @@ async def post_command(message: Message, command: CommandObject, session: AsyncS
     session.add(post)
     await session.commit()
     await message.answer(f"✍️ AI пишет пост #{post.id}, пришлю черновик через несколько секунд.")
+    start_generation(post.id)
+
+
+@router.message(Command("reel"))
+async def reel_command(message: Message, command: CommandObject, session: AsyncSession) -> None:
+    # /reel — Reels о товаре, о котором дольше всего не писали; /reel 12 — о товаре #12;
+    # /reel <пожелание> — с пожеланием к сценарию
+    args = (command.args or "").strip()
+    product, topic = None, ""
+    if args.isdigit():
+        product = await session.get(Product, int(args))
+        if product is None or not product.wb_article:
+            await message.answer(f"Товара #{args} с артикулом WB нет — посмотрите номера в админке, раздел «Товары».")
+            return
+    else:
+        topic = args
+        products = await products_by_freshness(session)
+        product = products[0] if products else None
+    if product is None:
+        await message.answer("Нет активных товаров с артикулом WB — не из чего делать Reels.")
+        return
+    post = ChannelPost(kind="reel", topic=topic, product_id=product.id, status="generating")
+    session.add(post)
+    await session.commit()
+    await message.answer(f"🎬 Делаю Reels #{post.id} про «{product.name}» — сценарий и видео будут через 1–2 минуты.")
     start_generation(post.id)
 
 

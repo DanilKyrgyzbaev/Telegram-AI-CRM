@@ -1,12 +1,14 @@
-"""Публичные файлы без ключа API: фото товаров и картинки сторис для Instagram и сайта."""
+"""Публичные файлы без ключа API: фото товаров, картинки сторис и видео Reels для Instagram и сайта."""
 
 from collections import OrderedDict
 
 from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
 from app.models import ChannelPost, Product
+from app.services.reel_video import ReelError, reel_video
 from app.services.story_image import story_image
 from app.services.wb_images import product_photo
 
@@ -38,3 +40,16 @@ async def story_picture(post_id: int, session: AsyncSession = Depends(get_sessio
     if picture is None:
         raise HTTPException(status_code=404)
     return Response(picture, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@router.get("/media/reels/{post_id}.mp4")
+async def reel_file(post_id: int, session: AsyncSession = Depends(get_session)) -> FileResponse:
+    """Видео Reels: Instagram скачивает его при публикации. Обычно уже собрано ботом, иначе соберётся сейчас."""
+    post = await session.get(ChannelPost, post_id)
+    if post is None or post.kind != "reel":
+        raise HTTPException(status_code=404)
+    try:
+        path = await reel_video(post)
+    except ReelError:
+        raise HTTPException(status_code=404)
+    return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "public, max-age=86400"})

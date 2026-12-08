@@ -19,6 +19,7 @@ from app.db import SessionLocal
 from app.instagram import api as instagram
 from app.models import ChannelPost
 from app.services.broadcasts import format_local, utcnow
+from app.services.reel_video import ReelError, parse_reel, reel_video
 from app.services.story_image import story_image
 from app.services.wb_images import CAPTION_LIMIT, product_photo
 
@@ -32,6 +33,8 @@ STATUS_LABELS = {
     "published": "опубликован",
     "failed": "ошибка",
 }
+
+KIND_LABELS = {"post": "пост", "story": "сторис", "reel": "Reels"}
 
 # Ссылки на фоновые задачи, чтобы сборщик мусора не остановил их раньше времени
 _tasks: set[asyncio.Task] = set()
@@ -69,11 +72,26 @@ def admin_keyboard(post: ChannelPost) -> InlineKeyboardMarkup:
 
 def describe(post: ChannelPost) -> str:
     """«пост #5» / «сторис #6» — для сообщений админу."""
-    return f"{'сторис' if post.kind == 'story' else 'пост'} #{post.id}"
+    return f"{KIND_LABELS.get(post.kind, 'пост')} #{post.id}"
+
+
+async def _send_reel(bot: Bot, chat_id: int | str, post: ChannelPost) -> TgMessage:
+    """Видео Reels с подписью и кнопками на WB. ReelError — видео собрать не удалось."""
+    video = await reel_video(post)
+    _, caption = parse_reel(post.text)
+    if len(caption) > CAPTION_LIMIT:
+        caption = caption[: CAPTION_LIMIT - 1] + "…"
+    return await bot.send_video(
+        chat_id, BufferedInputFile(video.read_bytes(), f"reels-{post.id}.mp4"),
+        caption=caption, parse_mode="HTML", reply_markup=post_keyboard(post),
+        width=1080, height=1920, supports_streaming=True,
+    )
 
 
 async def _send_post(bot: Bot, chat_id: int | str, post: ChannelPost) -> TgMessage:
     """Пост про товар — фото товара с WB и текст подписью; иначе (или если фото не нашлось) — просто текст."""
+    if post.kind == "reel":
+        return await _send_reel(bot, chat_id, post)
     if post.kind == "story":
         # Сторис уходит только в Instagram; админу показываем ту же картинку
         picture = await story_image(post)
@@ -106,6 +124,8 @@ async def send_draft_to_admins(bot: Bot, post: ChannelPost) -> None:
     """Черновик в личку админам: так он будет выглядеть в канале, плюс кнопки «Опубликовать» и т. д."""
     if post.kind == "story":
         title = f"📝 Черновик сторис #{post.id} для Instagram"
+    elif post.kind == "reel":
+        title = f"🎬 Черновик Reels #{post.id} для Instagram и канала (плашки и подпись можно поправить в админке)"
     else:
         title = f"📝 Черновик поста #{post.id} для канала и Instagram"
     if post.rubric in RUBRICS:
@@ -113,7 +133,10 @@ async def send_draft_to_admins(bot: Bot, post: ChannelPost) -> None:
     for chat_id in get_settings().admin_ids:
         try:
             await bot.send_message(chat_id, title + ":")
-            await _send_post(bot, chat_id, post)
+            try:
+                await _send_post(bot, chat_id, post)
+            except ReelError as e:
+                await bot.send_message(chat_id, f"⚠️ Видео не собралось: {html.escape(str(e))}")
             await bot.send_message(chat_id, "Что делаем?", reply_markup=admin_keyboard(post))
         except TelegramAPIError:
             logger.exception("Не удалось отправить черновик поста %s админу %s", post.id, chat_id)
@@ -202,7 +225,7 @@ async def publish(bot: Bot, session: AsyncSession, post: ChannelPost) -> bool:
         return False
     try:
         message = await _send_post(bot, channel_id, post)
-    except TelegramAPIError as e:
+    except (TelegramAPIError, ReelError) as e:
         logger.exception("Channel post %s failed", post.id)
         # Частая причина — бот не админ канала или нет права публиковать сообщения
         post.status, post.error = "failed", str(e)
@@ -219,15 +242,21 @@ async def publish_instagram(session: AsyncSession, post: ChannelPost) -> str | N
     """Копия поста про товар в Instagram. Возвращает строку для отчёта админу или None, если не публиковали."""
     if not get_settings().instagram_enabled or post.product is None:
         return None
-    image_url = instagram.product_image_url(post.product)
-    if image_url is None:
+    if post.kind == "reel":
+        media_url, text = instagram.reel_video_url(post.id), parse_reel(post.text)[1]
+    else:
+        media_url, text = instagram.product_image_url(post.product), post.text
+    if media_url is None:
         return None
     # В Instagram нет HTML-разметки: снимаем теги, возвращаем экранированные символы
-    caption = html.unescape(re.sub(r"<[^>]+>", "", post.text))
+    caption = html.unescape(re.sub(r"<[^>]+>", "", text))
     # Ссылки в подписи Instagram не кликабельны — даём артикул для поиска на WB
     caption += f"\n\n🛒 Артикул на Wildberries: {post.product.wb_article}"
     try:
-        post.instagram_media_id = await instagram.publish_photo(image_url, caption)
+        if post.kind == "reel":
+            post.instagram_media_id = await instagram.publish_reel(media_url, caption)
+        else:
+            post.instagram_media_id = await instagram.publish_photo(media_url, caption)
         post.instagram_error = None
     except (instagram.InstagramError, aiohttp.ClientError, asyncio.TimeoutError) as e:
         logger.exception("Instagram post %s failed", post.id)
@@ -271,11 +300,11 @@ async def publish_and_report(bot: Bot, post_id: int, statuses: tuple[str, ...]) 
         if await publish(bot, session, post):
             instagram_note = await publish_instagram(session, post)
             await _notify_admins(
-                bot, "\n".join(filter(None, [f"✅ Пост #{post_id} опубликован в канале.", instagram_note]))
+                bot, "\n".join(filter(None, [f"✅ {describe(post).capitalize()} опубликован в канале.", instagram_note]))
             )
         else:
             await _notify_admins(
                 bot,
-                f"⚠️ Пост #{post_id} не опубликован: {html.escape(post.error or '')}\n"
+                f"⚠️ {describe(post).capitalize()} не опубликован: {html.escape(post.error or '')}\n"
                 "Проверьте, что бот — администратор канала с правом «Публикация сообщений».",
             )

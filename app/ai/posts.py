@@ -66,6 +66,18 @@ STORY_PROMPT = """Ты — SMM-менеджер магазина одежды{sh
 STORY_TITLE_LIMIT = 28
 STORY_LINE_LIMIT = 60
 
+REEL_PROMPT = """Ты — SMM-менеджер магазина одежды{shop}. Напиши сценарий короткого Reels (12 секунд):
+три кадра с фото товара, на каждом крупная плашка с текстом, в конце — карточка с ценой.
+Ответ строго в таком виде, без кавычек, нумерации и пояснений:
+строка 1 — хук на первом кадре: интрига или боль покупателя, до {limit} символов;
+строка 2 — главный плюс вещи (крой, ткань, посадка), до {limit} символов;
+строка 3 — с чем носить или куда надеть, до {limit} символов;
+пустая строка;
+подпись к ролику: 2–4 коротких предложения, живо, призыв найти товар на Wildberries, можно 1–3 эмодзи, 3–5 хэштегов в конце.
+В строках 1–3 не используй эмодзи и хэштеги. Цену не пиши — её покажет карточка в конце.
+Не выдумывай характеристик, которых нет в описании."""
+REEL_PLATE_LIMIT = 34
+
 
 async def _catalog(session: AsyncSession) -> str:
     products = await session.scalars(select(Product).where(Product.is_active).order_by(Product.category))
@@ -136,7 +148,9 @@ async def write_post(session: AsyncSession, post: ChannelPost) -> str | None:
     """Текст поста в HTML-разметке Telegram или None, если AI не ответил."""
     if post.kind == "story":
         return await write_story(post)
-    system = SYSTEM_PROMPT.format(shop=_shop(), catalog=await _catalog(session))
+    if post.kind == "reel":
+        return await write_reel(post)
+    system =SYSTEM_PROMPT.format(shop=_shop(), catalog=await _catalog(session))
     text = await _ask(post, system, await _task(post))
     # AI пишет обычный текст, а пост отправляется как HTML
     return html.escape(text, quote=False) if text else None
@@ -152,3 +166,21 @@ async def write_story(post: ChannelPost) -> str | None:
     if len(lines) < 2:
         return None
     return f"{lines[0][:STORY_TITLE_LIMIT]}\n{lines[1][:STORY_LINE_LIMIT]}"
+
+
+async def write_reel(post: ChannelPost) -> str | None:
+    """Три плашки для видео и, после пустой строки, подпись. None — AI не ответил или нет товара."""
+    if post.product is None:
+        return None
+    p = post.product
+    task = f"Товар: «{p.name}» ({p.category}). {p.description}\nХарактеристики:\n{p.specs}"
+    if post.topic.strip():
+        task += f"\nПожелание к ролику: {post.topic.strip()}"
+    text = await _ask(post, REEL_PROMPT.format(shop=_shop(), limit=REEL_PLATE_LIMIT), task)
+    head, _, caption = (text or "").strip().partition("\n\n")
+    plates = [line.strip(" «»\"") for line in head.splitlines() if line.strip()]
+    if len(plates) < 3 or not caption.strip():
+        return None
+    # Подпись хранится как HTML (как у постов в канал): в Telegram она уходит с разметкой
+    plates_text = "\n".join(plate[:REEL_PLATE_LIMIT] for plate in plates[:3])
+    return plates_text + "\n\n" + html.escape(caption.strip(), quote=False)

@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     content_drafts_time: str = "08:00"
     content_post_time: str = "10:00"
     content_story_time: str = "18:00"
+    # Reels (видео из фото товара) в контент-плане: время публикации ЧЧ:ММ; пусто — Reels не готовятся
+    content_reel_time: str = ""
+    # Куда складывать готовые видео Reels (в Docker — общий том для бота и сайта)
+    media_dir: str = "var/media"
     # Название бренда для постов в канал и ссылка на все его товары на WB (кнопка под постом)
     shop_name: str = ""
     shop_url: str = ""
