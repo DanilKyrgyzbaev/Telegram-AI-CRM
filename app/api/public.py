@@ -1,9 +1,11 @@
 """Публичные файлы без ключа API: фото товаров, картинки сторис и видео Reels для Instagram и сайта."""
 
+import io
 from collections import OrderedDict
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from fastapi.responses import FileResponse
+from PIL import Image
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
@@ -40,6 +42,42 @@ async def product_image(product_id: int, session: AsyncSession = Depends(get_ses
     if product is None or not product.wb_article:
         raise HTTPException(status_code=404)
     return await _photo_response(product.wb_article, product.site_photo or 1)
+
+
+# Фото для сайта: уменьшенное и в WebP — в 3–4 раза легче JPEG с WB, страница открывается быстрее
+SITE_PHOTO_WIDTH = 900
+_webp: OrderedDict[tuple[int, int], bytes] = OrderedDict()
+
+
+async def _webp_response(article: int, number: int) -> Response:
+    key = (article, number)
+    if key not in _webp:
+        jpeg = (await _photo_response(article, number)).body
+        image = Image.open(io.BytesIO(jpeg)).convert("RGB")
+        if image.width > SITE_PHOTO_WIDTH:
+            image = image.resize((SITE_PHOTO_WIDTH, image.height * SITE_PHOTO_WIDTH // image.width), Image.LANCZOS)
+        buffer = io.BytesIO()
+        image.save(buffer, "WEBP", quality=80, method=4)
+        _webp[key] = buffer.getvalue()
+        if len(_webp) > PHOTOS_LIMIT:
+            _webp.popitem(last=False)
+    return Response(_webp[key], media_type="image/webp", headers={"Cache-Control": "public, max-age=604800"})
+
+
+@router.get("/media/products/{product_id}.webp")
+async def product_image_webp(product_id: int, session: AsyncSession = Depends(get_session)) -> Response:
+    product = await session.get(Product, product_id)
+    if product is None or not product.wb_article:
+        raise HTTPException(status_code=404)
+    return await _webp_response(product.wb_article, product.site_photo or 1)
+
+
+@router.get("/media/products/{product_id}/{number}.webp")
+async def product_gallery_webp(product_id: int, number: int, session: AsyncSession = Depends(get_session)) -> Response:
+    product = await session.get(Product, product_id)
+    if product is None or not product.wb_article or not 1 <= number <= GALLERY_LIMIT:
+        raise HTTPException(status_code=404)
+    return await _webp_response(product.wb_article, number)
 
 
 @router.get("/media/products/{product_id}/{number}.jpg")

@@ -56,6 +56,8 @@ class Product(Base):
     site_photo: Mapped[int] = mapped_column(default=0, server_default="0")
     # На этом фото нет надписей — такие фото ставим на видные места сайта (первый экран, плитки категорий)
     site_photo_clean: Mapped[bool] = mapped_column(default=False, server_default="false")
+    # Подробное описание для страницы товара на сайте (и для поисковиков): пишет AI по карточке WB, можно править
+    seo_text: Mapped[str] = mapped_column(Text, default="", server_default="")
     # Код в ссылке QR на упаковке: t.me/<bot>?start=q<код>
     qr_token: Mapped[str] = mapped_column(String(16), unique=True, default=new_qr_token)
     is_active: Mapped[bool] = mapped_column(default=True)
@@ -217,3 +219,17 @@ class Subscriber(Base):
 
     def __str__(self) -> str:
         return self.email
+
+
+class CategoryText(Base):
+    """Текст о категории для её страницы на сайте — помогает поисковикам понять, что здесь продаётся."""
+
+    __tablename__ = "category_texts"
+
+    category: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # Заголовок страницы для поисковиков (title); пусто — «<Категория> — <магазин>»
+    title: Mapped[str] = mapped_column(String(160), default="", server_default="")
+    text: Mapped[str] = mapped_column(Text, default="", server_default="")
+
+    def __str__(self) -> str:
+        return self.category

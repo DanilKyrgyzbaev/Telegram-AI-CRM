@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     contact_email: str = ""
     # Instagram магазина — кнопка под постами в канале
     instagram_url: str = ""
+    # Коды подтверждения сайта в Google Search Console и Яндекс Вебмастере (только сам код из meta-тега)
+    google_site_verification: str = ""
+    yandex_verification: str = ""
     # Домен сервера (тот же, что для HTTPS админки). Нужен Instagram: он сам скачивает фото для постов
     domain: str = ""
     # Instagram API (вход через Instagram). Пусто — интеграция выключена

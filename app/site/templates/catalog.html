@@ -1,6 +1,17 @@
 {% extends "base.html" %}
-{% block title %}{{ current }} — {{ shop }}{% endblock %}
-{% block description %}{{ current }} {{ shop }}: {{ products | length }} моделей оверсайз. Купить на Wildberries с доставкой.{% endblock %}
+{% block title %}{% if info and info.title %}{{ info.title }}{% else %}{{ current }} — {{ shop }}{% endif %}{% endblock %}
+{% block description %}{% if info and info.text %}{{ info.text | truncate(160) }}{% else %}{{ current }} {{ shop }}: {{ products | length }} моделей оверсайз. Купить на Wildberries с доставкой.{% endif %}{% endblock %}
+{% block jsonld %}
+<script type="application/ld+json">{{ {
+  "@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [
+    {"@type": "ListItem", "position": 1, "name": "Главная", "item": site_url ~ "/"},
+    {"@type": "ListItem", "position": 2, "name": current, "item": site_url ~ "/catalog/" ~ (current | slug)},
+  ],
+} | tojson }}</script>
+{% set ns = namespace(items=[]) %}
+{% for p in products %}{% set ns.items = ns.items + [{"@type": "ListItem", "position": loop.index, "name": p.name, "url": site_url ~ "/product/" ~ p.id}] %}{% endfor %}
+<script type="application/ld+json">{{ {"@context": "https://schema.org", "@type": "ItemList", "name": current, "itemListElement": ns.items} | tojson }}</script>
+{% endblock %}
 {% block style %}
 .cat-head { padding: clamp(40px, 6vw, 80px) 0 32px; text-align: center; }
 .cat-head h1 { font-size: clamp(48px, 7vw, 96px); margin: 14px 0 10px; }
@@ -11,6 +22,8 @@
 .chip:hover { border-color: var(--ink); }
 .chip.on { background: var(--ink); color: var(--bg); border-color: var(--ink); }
 .empty { color: var(--muted); padding: 40px 0; text-align: center; }
+.cat-text { max-width: 760px; margin: clamp(56px, 8vw, 96px) auto 0; color: var(--muted); font-size: 15px; }
+.cat-text p { margin: 0 0 14px; }
 {% endblock %}
 {% block content %}
 <div class="wrap">
@@ -21,13 +34,13 @@
   </section>
   <div class="chips">
     <a class="chip" href="/#catalog">Все</a>
-    {% for c in categories %}<a class="chip{% if c == current %} on{% endif %}" href="/?category={{ c | urlencode }}">{{ c }}</a>{% endfor %}
+    {% for c in categories %}<a class="chip{% if c == current %} on{% endif %}" href="/catalog/{{ c | slug }}">{{ c }}</a>{% endfor %}
   </div>
   {% if products %}
   <div class="grid">
     {% for p in products %}
     <a class="card reveal" href="/product/{{ p.id }}">
-      <div class="frame">{% if p.wb_article %}<img class="photo" src="/media/products/{{ p.id }}.jpg?v={{ p.site_photo }}" alt="{{ p.name }}" loading="lazy" onerror="this.style.visibility='hidden'">{% else %}<div class="photo"></div>{% endif %}</div>
+      <div class="frame">{% if p.wb_article %}<img class="photo" src="{{ p | photo }}" alt="{{ p.name }}" loading="lazy" onerror="this.style.visibility='hidden'">{% else %}<div class="photo"></div>{% endif %}</div>
       <span class="name">{{ p.name }}</span>
       <span class="price">{{ p.price | price }}</span>
     </a>
@@ -35,6 +48,9 @@
   </div>
   {% else %}
   <p class="empty">В этой категории пока нет моделей.</p>
+  {% endif %}
+  {% if info and info.text %}
+  <section class="cat-text">{% for para in info.text.split("\n") if para.strip() %}<p>{{ para }}</p>{% endfor %}</section>
   {% endif %}
 </div>
 <div class="section"></div>

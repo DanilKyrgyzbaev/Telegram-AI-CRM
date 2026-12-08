@@ -9,7 +9,24 @@
 <meta property="og:title" content="{{ self.title() }}">
 <meta property="og:description" content="{{ self.description() }}">
 <meta name="theme-color" content="#f7f3ee">
-{% block og %}{% endblock %}
+{# Адрес страницы без меток и параметров — поисковики считают его основным и не плодят дубли #}
+{% set canonical = site_url ~ request.url.path %}
+<link rel="canonical" href="{% block canonical %}{{ canonical }}{% endblock %}">
+<meta property="og:url" content="{{ self.canonical() }}">
+<meta property="og:locale" content="ru_RU">
+<meta name="twitter:card" content="summary_large_image">
+{% if google_verification %}<meta name="google-site-verification" content="{{ google_verification }}">{% endif %}
+{% if yandex_verification %}<meta name="yandex-verification" content="{{ yandex_verification }}">{% endif %}
+{% block og %}
+<meta property="og:type" content="website">
+{% if modal_product %}<meta property="og:image" content="{{ site_url }}/media/products/{{ modal_product.id }}.jpg">{% endif %}
+{% endblock %}
+<script type="application/ld+json">{{ {
+  "@context": "https://schema.org", "@type": "Organization", "name": shop, "url": site_url ~ "/",
+  "logo": site_url ~ "/logo.png",
+  "sameAs": [instagram_url, channel_url, shop_url] | select | list,
+} | tojson }}</script>
+{% block jsonld %}{% endblock %}
 <link rel="icon" href="/favicon.png?v=2" type="image/png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -182,7 +199,7 @@ footer .subscribe .btn:hover { background: transparent; color: #f7f3ee; }
 <header class="top"><div class="wrap">
   <nav class="main">
     <a href="/#catalog">Каталог</a>
-    {% for c in nav_categories[:2] %}<a href="/?category={{ c | urlencode }}">{{ c }}</a>{% endfor %}
+    {% for c in nav_categories[:2] %}<a href="/catalog/{{ c | slug }}">{{ c }}</a>{% endfor %}
   </nav>
   <button class="burger" type="button" aria-label="Меню" onclick="document.getElementById('drawer').classList.add('open')"><span></span><span></span><span></span></button>
   <a class="logo" href="/" aria-label="{{ shop }}"><span class="logo-mark"></span></a>
@@ -197,7 +214,7 @@ footer .subscribe .btn:hover { background: transparent; color: #f7f3ee; }
   <button class="close" type="button" aria-label="Закрыть" onclick="document.getElementById('drawer').classList.remove('open')">×</button>
   <div class="big">
     <a href="/#catalog">Каталог</a>
-    {% for c in nav_categories %}<a href="/?category={{ c | urlencode }}">{{ c }}</a>{% endfor %}
+    {% for c in nav_categories %}<a href="/catalog/{{ c | slug }}">{{ c }}</a>{% endfor %}
     <a href="/about">О бренде</a>
   </div>
   <div class="small">
@@ -249,7 +266,7 @@ footer .subscribe .btn:hover { background: transparent; color: #f7f3ee; }
       </div>
       <div><h4>Каталог</h4><ul>
         <li><a href="/#catalog">Все модели</a></li>
-        {% for c in nav_categories %}<li><a href="/?category={{ c | urlencode }}">{{ c }}</a></li>{% endfor %}
+        {% for c in nav_categories %}<li><a href="/catalog/{{ c | slug }}">{{ c }}</a></li>{% endfor %}
       </ul></div>
       <div><h4>Покупателям</h4><ul>
         <li><a href="/delivery">Доставка и оплата</a></li>
@@ -274,7 +291,7 @@ footer .subscribe .btn:hover { background: transparent; color: #f7f3ee; }
 
 <div class="modal" id="news-modal" role="dialog" aria-modal="true" aria-labelledby="news-title">
   <div class="box">
-    {% if modal_product %}<img src="/media/products/{{ modal_product.id }}.jpg?v={{ modal_product.site_photo }}" alt="" loading="lazy" onerror="this.remove()">{% endif %}
+    {% if modal_product %}<img src="{{ modal_product | photo }}" alt="" loading="lazy" onerror="this.remove()">{% endif %}
     <div class="body">
       <button class="x" type="button" aria-label="Закрыть" data-close>×</button>
       <span class="eyebrow">{{ shop }}</span>
