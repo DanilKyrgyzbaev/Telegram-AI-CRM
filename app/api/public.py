@@ -14,22 +14,41 @@ from app.services.wb_images import product_photo
 
 router = APIRouter()
 
-# Instagram скачивает фото при публикации и для карточек в Direct — не ходим каждый раз на WB
-_photos: OrderedDict[int, bytes] = OrderedDict()
-PHOTOS_LIMIT = 100
+# Instagram и сайт берут фото отсюда — не ходим каждый раз на WB. Ключ — (артикул, номер фото)
+_photos: OrderedDict[tuple[int, int], bytes] = OrderedDict()
+PHOTOS_LIMIT = 200
+# Галерея на странице товара — не больше стольких фото
+GALLERY_LIMIT = 8
+
+
+async def _photo_response(article: int, number: int) -> Response:
+    key = (article, number)
+    if key not in _photos:
+        photo = await product_photo(article, number)
+        if photo is None:
+            raise HTTPException(status_code=404)
+        _photos[key] = photo
+        if len(_photos) > PHOTOS_LIMIT:
+            _photos.popitem(last=False)
+    return Response(_photos[key], media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @router.get("/media/products/{product_id}.jpg")
 async def product_image(product_id: int, session: AsyncSession = Depends(get_session)) -> Response:
-    if product_id not in _photos:
-        product = await session.get(Product, product_id)
-        photo = await product_photo(product.wb_article) if product and product.wb_article else None
-        if photo is None:
-            raise HTTPException(status_code=404)
-        _photos[product_id] = photo
-        if len(_photos) > PHOTOS_LIMIT:
-            _photos.popitem(last=False)
-    return Response(_photos[product_id], media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+    """Главное фото товара: выбранное для сайта (без надписей), иначе первое фото карточки WB."""
+    product = await session.get(Product, product_id)
+    if product is None or not product.wb_article:
+        raise HTTPException(status_code=404)
+    return await _photo_response(product.wb_article, product.site_photo or 1)
+
+
+@router.get("/media/products/{product_id}/{number}.jpg")
+async def product_gallery_image(product_id: int, number: int, session: AsyncSession = Depends(get_session)) -> Response:
+    """N-е фото карточки WB — для галереи на странице товара."""
+    product = await session.get(Product, product_id)
+    if product is None or not product.wb_article or not 1 <= number <= GALLERY_LIMIT:
+        raise HTTPException(status_code=404)
+    return await _photo_response(product.wb_article, number)
 
 
 @router.get("/media/stories/{post_id}.jpg")

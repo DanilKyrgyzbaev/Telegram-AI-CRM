@@ -6,47 +6,121 @@
 {% if product.wb_article %}<meta property="og:image" content="{{ request.url_for('product_image', product_id=product.id) }}">{% endif %}
 {% endblock %}
 {% block style %}
-.back { display: inline-block; margin: 24px 0 20px; color: var(--muted); text-decoration: none; font-size: 14px; }
-.back:hover { color: var(--ink); }
-.item { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 48px; align-items: start; }
-.item .cat { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
-.item h1 { font: 600 clamp(30px, 4.5vw, 46px)/1.1 "Cormorant Garamond", Georgia, serif; margin: 6px 0 14px; }
-.item .price { font-size: 26px; font-weight: 700; }
-.item .note { color: var(--muted); font-size: 13px; margin: 4px 0 24px; }
-.item .desc { white-space: pre-line; margin: 0 0 28px; }
-.item .actions { display: flex; flex-direction: column; gap: 10px; max-width: 360px; }
-.item .article { color: var(--muted); font-size: 13px; margin-top: 18px; }
-h2 { font: 600 30px/1.2 "Cormorant Garamond", Georgia, serif; margin: 64px 0 20px; }
-@media (max-width: 760px) { .item { grid-template-columns: 1fr; gap: 24px; } .item .actions { max-width: none; } }
+.crumbs { padding: 26px 0; font-size: 13px; color: var(--muted); }
+.crumbs a { text-decoration: none; }
+.crumbs a:hover { color: var(--ink); }
+.item { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: clamp(28px, 5vw, 72px); align-items: start; }
+/* Галерея: миниатюры слева, большое фото справа */
+.gallery { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 14px; }
+.thumbs { display: flex; flex-direction: column; gap: 10px; }
+.thumbs button { padding: 0; border: 1px solid transparent; background: var(--sand); cursor: pointer; aspect-ratio: 3 / 4; }
+.thumbs button.on { border-color: var(--ink); }
+.thumbs img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.main-photo { background: var(--sand); }
+.info { position: sticky; top: 100px; }
+.info h1 { font-size: clamp(36px, 4vw, 54px); margin: 12px 0 16px; }
+.info .price { font-size: 22px; margin-bottom: 6px; }
+.info .note { color: var(--muted); font-size: 13px; margin: 0 0 28px; }
+.info .lead { margin: 0 0 30px; color: #3d3731; }
+.info .actions { display: grid; gap: 10px; margin-bottom: 34px; }
+.info .actions .btn { width: 100%; }
+details { border-top: 1px solid var(--line); }
+details:last-of-type { border-bottom: 1px solid var(--line); }
+summary { list-style: none; cursor: pointer; padding: 18px 0; font-size: 13px; font-weight: 600; letter-spacing: .12em;
+          text-transform: uppercase; display: flex; justify-content: space-between; }
+summary::-webkit-details-marker { display: none; }
+summary::after { content: "+"; font-size: 18px; font-weight: 400; }
+details[open] summary::after { content: "−"; }
+details .content { padding: 0 0 22px; font-size: 15px; color: #3d3731; }
+.specs { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 8px 20px; }
+.specs dt { color: var(--muted); }
+.specs dd { margin: 0; }
+.table-wrap { overflow-x: auto; }
+table.sizes { border-collapse: collapse; width: 100%; font-size: 14px; }
+table.sizes th, table.sizes td { padding: 9px 10px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+table.sizes th { font-weight: 600; font-size: 12px; color: var(--muted); }
+.article { color: var(--muted); font-size: 13px; margin-top: 22px; }
+@media (max-width: 980px) {
+  .item { grid-template-columns: 1fr; }
+  .gallery { grid-template-columns: 1fr; }
+  .thumbs { flex-direction: row; order: 2; overflow-x: auto; }
+  .thumbs button { width: 64px; flex: none; }
+  .info { position: static; }
+}
 {% endblock %}
 {% block content %}
-<a class="back" href="/{% if product.category %}?category={{ product.category | urlencode }}{% endif %}">← Каталог</a>
-<div class="item">
-  {% if product.wb_article %}<img class="photo" src="/media/products/{{ product.id }}.jpg" alt="{{ product.name }}" onerror="this.replaceWith(Object.assign(document.createElement('div'), {className: 'photo'}))">{% else %}<div class="photo"></div>{% endif %}
-  <div>
-    {% if product.category %}<span class="cat">{{ product.category }}</span>{% endif %}
-    <h1>{{ product.name }}</h1>
-    <div class="price">{{ product.price | price }}</div>
-    <p class="note">Актуальная цена и размеры — на Wildberries</p>
-    {% if product.description %}<p class="desc">{{ product.description }}</p>{% endif %}
-    <div class="actions">
-      {% if product.wb_url %}<a class="btn btn-buy" href="{{ product.wb_url }}" target="_blank" rel="noopener">Купить на Wildberries</a>{% endif %}
-      {% if bot_size_url %}<a class="btn btn-ghost" href="{{ bot_size_url }}" target="_blank" rel="noopener">Спросить про размер в Telegram</a>{% endif %}
+{% set first = product.site_photo or 1 %}
+<div class="wrap">
+  <div class="crumbs"><a href="/">Главная</a> / {% if product.category %}<a href="/?category={{ product.category | urlencode }}">{{ product.category }}</a> / {% endif %}{{ product.name }}</div>
+  <div class="item">
+    <div class="gallery">
+      <div class="thumbs" aria-label="Фото товара">
+        {% if product.wb_article %}
+        {# Сначала выбранное «чистое» фото, затем остальные по порядку; отсутствующие на WB скрываются сами #}
+        {% for n in [first] + (range(1, 9) | reject("equalto", first) | list) %}
+        <button type="button" data-src="/media/products/{{ product.id }}/{{ n }}.jpg"{% if loop.first %} class="on"{% endif %}>
+          <img src="/media/products/{{ product.id }}/{{ n }}.jpg" alt="{{ product.name }}, фото {{ loop.index }}" loading="lazy" onerror="this.parentElement.remove()">
+        </button>
+        {% endfor %}
+        {% endif %}
+      </div>
+      {% if product.wb_article %}<img class="photo main-photo" id="main-photo" src="/media/products/{{ product.id }}.jpg" alt="{{ product.name }}" fetchpriority="high">{% else %}<div class="photo"></div>{% endif %}
     </div>
-    {% if product.wb_article %}<p class="article">Артикул WB: {{ product.wb_article }}</p>{% endif %}
+    <div class="info">
+      {% if product.category %}<span class="eyebrow">{{ product.category }}</span>{% endif %}
+      <h1>{{ product.name }}</h1>
+      <div class="price">{{ product.price | price }}</div>
+      <p class="note">Актуальная цена и наличие размеров — в карточке на Wildberries</p>
+      {% if product.description %}<p class="lead">{{ product.description }}</p>{% endif %}
+      <div class="actions">
+        {% if product.wb_url %}<a class="btn btn-dark" href="{{ product.wb_url }}" target="_blank" rel="noopener">Купить на Wildberries</a>{% endif %}
+        {% if bot_size_url %}<a class="btn btn-line" href="{{ bot_size_url }}" target="_blank" rel="noopener">Подобрать размер в Telegram</a>{% endif %}
+      </div>
+      {% if product.specs %}
+      <details open><summary>Состав и характеристики</summary><div class="content">
+        <dl class="specs">
+          {% for line in product.specs.splitlines() if ":" in line %}{% set k, v = line.split(":", 1) %}<dt>{{ k }}</dt><dd>{{ v.strip() }}</dd>{% endfor %}
+        </dl>
+      </div></details>
+      {% endif %}
+      {% if size_table %}
+      <details><summary>Таблица размеров</summary><div class="content table-wrap">
+        <table class="sizes">
+          <tr>{% for h in size_table[0] %}<th>{{ h }}</th>{% endfor %}</tr>
+          {% for row in size_table[1] %}<tr>{% for cell in row %}<td>{{ cell }}</td>{% endfor %}</tr>{% endfor %}
+        </table>
+      </div></details>
+      {% endif %}
+      <details><summary>Доставка и возврат</summary><div class="content">
+        Заказ оформляется на Wildberries: доставка в пункт выдачи или курьером, оплата и возврат — по правилам WB.
+        <a href="/delivery">Подробнее</a>
+      </div></details>
+      {% if product.wb_article %}<p class="article">Артикул WB: {{ product.wb_article }}</p>{% endif %}
+    </div>
   </div>
-</div>
 
-{% if similar %}
-<h2>Похожие модели</h2>
-<div class="grid">
-  {% for p in similar %}
-  <a class="card" href="/product/{{ p.id }}">
-    {% if p.wb_article %}<img class="photo" src="/media/products/{{ p.id }}.jpg" alt="{{ p.name }}" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement('div'), {className: 'photo'}))">{% else %}<div class="photo"></div>{% endif %}
-    <span class="name">{{ p.name }}</span>
-    <span class="price">{{ p.price | price }}</span>
-  </a>
-  {% endfor %}
+  {% if similar %}
+  <section class="section">
+    <div class="section-head"><h2>Вам может понравиться</h2></div>
+    <div class="grid">
+      {% for p in similar[:3] %}
+      <a class="card reveal" href="/product/{{ p.id }}">
+        <div class="frame">{% if p.wb_article %}<img class="photo" src="/media/products/{{ p.id }}.jpg" alt="{{ p.name }}" loading="lazy" onerror="this.style.visibility='hidden'">{% else %}<div class="photo"></div>{% endif %}</div>
+        <span class="name">{{ p.name }}</span>
+        <span class="price">{{ p.price | price }}</span>
+      </a>
+      {% endfor %}
+    </div>
+  </section>
+  {% else %}<div class="section"></div>{% endif %}
 </div>
-{% endif %}
+{% endblock %}
+{% block script %}
+<script>
+// Галерея: клик по миниатюре — большое фото
+document.querySelectorAll('.thumbs button').forEach(button => button.addEventListener('click', () => {
+  document.getElementById('main-photo').src = button.dataset.src;
+  document.querySelectorAll('.thumbs button').forEach(b => b.classList.toggle('on', b === button));
+}));
+</script>
 {% endblock %}

@@ -93,7 +93,7 @@ async def story_image(post: ChannelPost) -> bytes | None:
         return None
     key = (post.id, post.text)
     if key not in _cache:
-        photo = await product_photo(post.product.wb_article)
+        photo = await product_photo(post.product.wb_article, post.product.site_photo or 1)
         if photo is None:
             return None
         title, line = post.text.split("\n", 1)

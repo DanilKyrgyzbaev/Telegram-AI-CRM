@@ -52,6 +52,10 @@ class Product(Base):
     # С карточки WB (app/services/wb_cards.py): состав, сезон и т. п., таблица размеров — по ним AI подбирает размер
     specs: Mapped[str] = mapped_column(Text, default="", server_default="")
     size_chart: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # Номер фото карточки WB для сайта: без надписей-инфографики (выбирает AI, можно поменять). 0 — первое фото
+    site_photo: Mapped[int] = mapped_column(default=0, server_default="0")
+    # На этом фото нет надписей — такие фото ставим на видные места сайта (первый экран, плитки категорий)
+    site_photo_clean: Mapped[bool] = mapped_column(default=False, server_default="false")
     # Код в ссылке QR на упаковке: t.me/<bot>?start=q<код>
     qr_token: Mapped[str] = mapped_column(String(16), unique=True, default=new_qr_token)
     is_active: Mapped[bool] = mapped_column(default=True)
@@ -198,3 +202,18 @@ class AppSetting(Base):
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[str] = mapped_column(Text)
     updated_at: Mapped[datetime] = mapped_column(default=_utcnow, onupdate=_utcnow)
+
+
+class Subscriber(Base):
+    """Подписчик рассылки с сайта: оставил email в форме «Подпишись и получи скидку»."""
+
+    __tablename__ = "subscribers"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True)
+    # female / male / none — как в форме
+    gender: Mapped[str] = mapped_column(String(8), default="none", server_default="none")
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    def __str__(self) -> str:
+        return self.email

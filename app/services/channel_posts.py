@@ -100,7 +100,7 @@ async def _send_post(bot: Bot, chat_id: int | str, post: ChannelPost) -> TgMessa
         return await bot.send_message(chat_id, html.escape(post.text) or "(нет текста)")
     photo = None
     if post.product and post.product.wb_article and len(post.text) <= CAPTION_LIMIT:
-        photo = await product_photo(post.product.wb_article)
+        photo = await product_photo(post.product.wb_article, post.product.site_photo or 1)
     if photo is not None:
         return await bot.send_photo(
             chat_id, BufferedInputFile(photo, f"product-{post.product.id}.jpg"),
