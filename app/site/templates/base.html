@@ -274,7 +274,7 @@ footer .subscribe .btn:hover { background: transparent; color: #f7f3ee; }
 
 <div class="modal" id="news-modal" role="dialog" aria-modal="true" aria-labelledby="news-title">
   <div class="box">
-    {% if modal_product %}<img src="/media/products/{{ modal_product.id }}.jpg" alt="" loading="lazy" onerror="this.remove()">{% endif %}
+    {% if modal_product %}<img src="/media/products/{{ modal_product.id }}.jpg?v={{ modal_product.site_photo }}" alt="" loading="lazy" onerror="this.remove()">{% endif %}
     <div class="body">
       <button class="x" type="button" aria-label="Закрыть" data-close>×</button>
       <span class="eyebrow">{{ shop }}</span>

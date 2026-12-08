@@ -64,7 +64,7 @@ table.sizes th { font-weight: 600; font-size: 12px; color: var(--muted); }
         {% endfor %}
         {% endif %}
       </div>
-      {% if product.wb_article %}<img class="photo main-photo" id="main-photo" src="/media/products/{{ product.id }}.jpg" alt="{{ product.name }}" fetchpriority="high">{% else %}<div class="photo"></div>{% endif %}
+      {% if product.wb_article %}<img class="photo main-photo" id="main-photo" src="/media/products/{{ product.id }}.jpg?v={{ product.site_photo }}" alt="{{ product.name }}" fetchpriority="high">{% else %}<div class="photo"></div>{% endif %}
     </div>
     <div class="info">
       {% if product.category %}<span class="eyebrow">{{ product.category }}</span>{% endif %}
@@ -105,7 +105,7 @@ table.sizes th { font-weight: 600; font-size: 12px; color: var(--muted); }
     <div class="grid">
       {% for p in similar[:3] %}
       <a class="card reveal" href="/product/{{ p.id }}">
-        <div class="frame">{% if p.wb_article %}<img class="photo" src="/media/products/{{ p.id }}.jpg" alt="{{ p.name }}" loading="lazy" onerror="this.style.visibility='hidden'">{% else %}<div class="photo"></div>{% endif %}</div>
+        <div class="frame">{% if p.wb_article %}<img class="photo" src="/media/products/{{ p.id }}.jpg?v={{ p.site_photo }}" alt="{{ p.name }}" loading="lazy" onerror="this.style.visibility='hidden'">{% else %}<div class="photo"></div>{% endif %}</div>
         <span class="name">{{ p.name }}</span>
         <span class="price">{{ p.price | price }}</span>
       </a>

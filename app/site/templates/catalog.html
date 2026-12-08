@@ -27,7 +27,7 @@
   <div class="grid">
     {% for p in products %}
     <a class="card reveal" href="/product/{{ p.id }}">
-      <div class="frame">{% if p.wb_article %}<img class="photo" src="/media/products/{{ p.id }}.jpg" alt="{{ p.name }}" loading="lazy" onerror="this.style.visibility='hidden'">{% else %}<div class="photo"></div>{% endif %}</div>
+      <div class="frame">{% if p.wb_article %}<img class="photo" src="/media/products/{{ p.id }}.jpg?v={{ p.site_photo }}" alt="{{ p.name }}" loading="lazy" onerror="this.style.visibility='hidden'">{% else %}<div class="photo"></div>{% endif %}</div>
       <span class="name">{{ p.name }}</span>
       <span class="price">{{ p.price | price }}</span>
     </a>
