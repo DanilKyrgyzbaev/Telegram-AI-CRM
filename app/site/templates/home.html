@@ -1,5 +1,10 @@
 {% extends "base.html" %}
-{% block title %}{{ shop }} — базовая одежда оверсайз{% endblock %}
+{% block title %}{{ shop }} — базовая одежда оверсайз: худи, брюки, костюмы{% endblock %}
+{% block jsonld %}
+<script type="application/ld+json">{{ {
+  "@context": "https://schema.org", "@type": "WebSite", "name": shop, "url": site_url ~ "/", "inLanguage": "ru",
+} | tojson }}</script>
+{% endblock %}
 {% block style %}
 /* Первый экран: крупный заголовок и два фото внахлёст */
 .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: clamp(24px, 5vw, 80px);
@@ -115,7 +120,7 @@
 {% block content %}
 {% macro product_card(p) %}
 <a class="card" href="/product/{{ p.id }}">
-  <div class="frame">{% if p.wb_article %}<img class="photo" src="/media/products/{{ p.id }}.jpg?v={{ p.site_photo }}" alt="{{ p.name }}" loading="lazy" onerror="this.style.visibility='hidden'">{% else %}<div class="photo"></div>{% endif %}</div>
+  <div class="frame">{% if p.wb_article %}<img class="photo" src="{{ p | photo }}" alt="{{ p.name }}" loading="lazy" onerror="this.style.visibility='hidden'">{% else %}<div class="photo"></div>{% endif %}</div>
   {% if p.category %}<span class="cat">{{ p.category }}</span>{% endif %}
   <span class="name">{{ p.name }}</span>
   <span class="price">{{ p.price | price }}</span>
@@ -134,8 +139,8 @@
   </div>
   {% if hero %}
   <div class="stack reveal">
-    <img class="a" src="/media/products/{{ hero[0].id }}.jpg?v={{ hero[0].site_photo }}" alt="{{ hero[0].name }}" fetchpriority="high">
-    {% if hero|length > 1 %}<img class="b" src="/media/products/{{ hero[1].id }}.jpg?v={{ hero[1].site_photo }}" alt="{{ hero[1].name }}">{% endif %}
+    <img class="a" src="{{ hero[0] | photo }}" alt="{{ hero[0].name }}" fetchpriority="high">
+    {% if hero|length > 1 %}<img class="b" src="{{ hero[1] | photo }}" alt="{{ hero[1].name }}">{% endif %}
     <span class="tag">{{ shop }} · {{ hero[0].category }}</span>
   </div>
   {% endif %}
@@ -162,8 +167,8 @@
   </div>
   <div class="cats">
     {% for c in categories if c in covers %}
-    <a class="cat-tile reveal" href="/?category={{ c | urlencode }}">
-      <img src="/media/products/{{ covers[c].id }}.jpg?v={{ covers[c].site_photo }}" alt="{{ c }}" loading="lazy">
+    <a class="cat-tile reveal" href="/catalog/{{ c | slug }}">
+      <img src="{{ covers[c] | photo }}" alt="{{ c }}" loading="lazy">
       <div class="label"><h3>{{ c }}</h3><small>{{ counts[c] }} мод.</small></div>
     </a>
     {% endfor %}
@@ -202,7 +207,7 @@
 
 {% if look %}
 <section class="look">
-  <img src="/media/products/{{ look.id }}.jpg?v={{ look.site_photo }}" alt="{{ look.name }}" loading="lazy">
+  <img src="{{ look | photo }}" alt="{{ look.name }}" loading="lazy">
   <div class="text reveal">
     <span class="eyebrow">Образ недели</span>
     <h2>{{ look.name }}</h2>
@@ -229,7 +234,7 @@
   {% if categories %}
   <div class="chips">
     <a class="chip on" href="/#catalog">Все</a>
-    {% for c in categories %}<a class="chip" href="/?category={{ c | urlencode }}">{{ c }}</a>{% endfor %}
+    {% for c in categories %}<a class="chip" href="/catalog/{{ c | slug }}">{{ c }}</a>{% endfor %}
   </div>
   {% endif %}
   <div class="grid">

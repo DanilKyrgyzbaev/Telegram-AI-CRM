@@ -18,10 +18,13 @@ from starlette.responses import RedirectResponse, Response
 
 from app.ai.catalog import product_draft
 from app.ai.photo_picker import pick_site_photo
+from app.ai.seo import write_category_text, write_product_text
 from app.ai.posts import RUBRICS
 from app.config import get_settings
 from app.db import SessionLocal, engine
-from app.models import Broadcast, Campaign, ChannelPost, Client, Discount, Message, Product, Purchase, Subscriber
+from app.models import (
+    Broadcast, Campaign, CategoryText, ChannelPost, Client, Discount, Message, Product, Purchase, Subscriber,
+)
 from app.services.broadcasts import format_local, local_tz, utcnow
 from app.services.channel_posts import STATUS_LABELS, create_auto_post, start_generation
 from app.services.content_plan import create_day_drafts, week_plan
@@ -115,6 +118,7 @@ class ProductAdmin(ModelView, model=Product):
         Product.price: "Цена", Product.wb_article: "Артикул WB", Product.is_active: "В продаже",
         Product.specs: "Характеристики (с WB)", Product.size_chart: "Размеры (с WB)", "sizes": "Размеры",
         Product.site_photo: "Фото для сайта (№)", Product.site_photo_clean: "Фото без надписей",
+        Product.seo_text: "Подробное описание (сайт)",
     }
     column_formatters = {
         "sizes": lambda m, a: ", ".join(line.split(":")[0] for line in m.size_chart.splitlines()) or "—",
@@ -127,7 +131,7 @@ class ProductAdmin(ModelView, model=Product):
     column_sortable_list = [Product.id, Product.name, Product.category, Product.price]
     form_columns = [
         Product.name, Product.category, Product.price, Product.wb_article, Product.description, Product.is_active,
-        Product.specs, Product.size_chart, Product.site_photo, Product.site_photo_clean,
+        Product.specs, Product.size_chart, Product.site_photo, Product.site_photo_clean, Product.seo_text,
     ]
     form_args = {
         "wb_article": {"description": "Артикул на Wildberries — под рекомендациями AI появится кнопка на этот товар."},
@@ -137,10 +141,14 @@ class ProductAdmin(ModelView, model=Product):
         "size_chart": {"description": "Таблица размеров с WB — по ней AI называет покупателю точный размер."},
         "site_photo": {"description": "Какое по счёту фото карточки WB показывать на сайте и в постах (лучше без "
                        "надписей). 0 — первое. Подобрать автоматически — кнопка «🖼 Подобрать фото (AI)» в списке."},
+        "seo_text": {"description": "Текст на странице товара на сайте — его читают покупатели и поисковики. "
+                     "Написать автоматически — кнопка «✍️ SEO-тексты (AI)» в списке товаров."},
         "site_photo_clean": {"description": "Отметьте, если на фото нет надписей: такие фото сайт ставит на первый "
                              "экран, в плитки категорий и в окно подписки."},
     }
-    form_widget_args = {"description": {"rows": 5}, "specs": {"rows": 6}, "size_chart": {"rows": 6}}
+    form_widget_args = {
+        "description": {"rows": 5}, "specs": {"rows": 6}, "size_chart": {"rows": 6}, "seo_text": {"rows": 10},
+    }
 
     async def after_model_change(self, data: dict, model: Product, is_created: bool, request: Request) -> None:
         # Указали артикул, а размеров ещё нет — сразу подтягиваем их с карточки WB
@@ -177,6 +185,20 @@ class ProductAdmin(ModelView, model=Product):
             await session.commit()
         return RedirectResponse(request.url_for("admin:list", identity=self.identity), status_code=302)
 
+    @action(name="seo_texts", label="✍️ SEO-тексты (AI)",
+            confirmation_message="AI напишет подробные описания выбранных товаров для сайта (заменит текущие) "
+            "и тексты их категорий, если их ещё нет. ~10–20 секунд на товар. Продолжить?")
+    async def seo_texts(self, request: Request) -> RedirectResponse:
+        ids = [int(pk) for pk in request.query_params.get("pks", "").split(",") if pk]
+        async with SessionLocal() as session:
+            for product_id in ids:
+                product = await session.get(Product, product_id)
+                if product is not None and (text := await write_product_text(product)):
+                    product.seo_text = text
+            await session.commit()
+            await fill_category_texts(session)
+        return RedirectResponse(request.url_for("admin:list", identity=self.identity), status_code=302)
+
     @action(name="qr", label="Скачать QR для упаковки", add_in_list=False)
     async def download_qr(self, request: Request) -> Response:
         product_id = int(request.query_params["pks"].split(",")[0])
@@ -189,6 +211,40 @@ class ProductAdmin(ModelView, model=Product):
             media_type="image/png",
             headers={"Content-Disposition": f'attachment; filename="qr-product-{product_id}.png"'},
         )
+
+
+async def fill_category_texts(session) -> None:
+    """Пишет тексты для категорий, у которых их ещё нет."""
+    products = list(await session.scalars(select(Product).where(Product.is_active)))
+    for category in sorted({p.category for p in products if p.category}):
+        if await session.get(CategoryText, category) is not None:
+            continue
+        if result := await write_category_text(category, [p for p in products if p.category == category]):
+            session.add(CategoryText(category=category, title=result[0], text=result[1]))
+            await session.commit()
+
+
+class CategoryTextAdmin(ModelView, model=CategoryText):
+    name = "Текст категории"
+    name_plural = "Тексты категорий (сайт)"
+    icon = "fa-solid fa-align-left"
+    column_list = [CategoryText.category, CategoryText.title, CategoryText.text]
+    column_labels = {CategoryText.category: "Категория", CategoryText.title: "Заголовок для поисковиков",
+                     CategoryText.text: "Текст на странице"}
+    column_formatters = {CategoryText.text: lambda m, a: m.text[:120] + ("…" if len(m.text) > 120 else "")}
+    form_columns = [CategoryText.category, CategoryText.title, CategoryText.text]
+    form_args = {
+        "category": {"description": "Точно как в товарах, например «Брюки»."},
+        "title": {"description": "До 60 символов — так страница выглядит в Google и Яндексе."},
+    }
+    form_widget_args = {"text": {"rows": 8}}
+
+    @action(name="write_missing", label="✍️ Написать недостающие (AI)",
+            confirmation_message="AI напишет тексты для категорий, у которых их ещё нет. Продолжить?")
+    async def write_missing(self, request: Request) -> RedirectResponse:
+        async with SessionLocal() as session:
+            await fill_category_texts(session)
+        return RedirectResponse(request.url_for("admin:list", identity=self.identity), status_code=302)
 
 
 class SubscriberAdmin(ModelView, model=Subscriber):
@@ -590,5 +646,6 @@ def setup_admin(app: FastAPI) -> None:
     for view in (
         ClientAdmin, MessageAdmin, PurchaseAdmin, ProductAdmin, AddFromWbView,
         DiscountAdmin, CampaignAdmin, BroadcastAdmin, ChannelPostAdmin, ContentPlanView, SubscriberAdmin,
+        CategoryTextAdmin,
     ):
         admin.add_view(view)

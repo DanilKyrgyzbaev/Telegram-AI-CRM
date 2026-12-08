@@ -6,12 +6,13 @@ from datetime import timedelta
 from pathlib import Path
 
 import segno
+from PIL import Image
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 from aiogram.utils.web_app import safe_parse_webapp_init_data
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from sqlalchemy import Select, func, select
@@ -22,7 +23,7 @@ from app.ai import manager
 from app.bot.keyboards import height_keyboard
 from app.config import get_settings
 from app.db import SessionLocal, get_session
-from app.models import Product, Subscriber
+from app.models import CategoryText, Product, Subscriber
 from app.services.broadcasts import utcnow
 from app.services.clients import get_or_create_client
 from app.services.promo import current_promo, format_expires
@@ -62,6 +63,29 @@ def _price(value) -> str:
 
 templates.env.filters["price"] = _price
 
+# Транслитерация для адресов категорий: «Худи и свитшоты» → /catalog/hudi-i-svitshoty
+_TRANSLIT = dict(zip(
+    "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+    ["a", "b", "v", "g", "d", "e", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s", "t", "u", "f",
+     "h", "ts", "ch", "sh", "sch", "", "y", "", "e", "yu", "ya"],
+))
+
+
+def slugify(text: str) -> str:
+    latin = "".join(_TRANSLIT.get(ch, ch) for ch in text.lower())
+    return "-".join(filter(None, "".join(ch if ch.isascii() and ch.isalnum() else " " for ch in latin).split()))
+
+
+def _photo(product: Product, number: int | None = None) -> str:
+    """Адрес лёгкого WebP-фото товара для сайта; номер — для галереи. ?v — чтобы браузер обновил смененное фото."""
+    if number is not None:
+        return f"/media/products/{product.id}/{number}.webp"
+    return f"/media/products/{product.id}.webp?v={product.site_photo}"
+
+
+templates.env.filters["slug"] = slugify
+templates.env.filters["photo"] = _photo
+
 
 async def _bot_url() -> str | None:
     # Ссылка на бота не должна ронять сайт, если Telegram недоступен
@@ -97,6 +121,10 @@ async def _context(request: Request, **extra) -> dict:
         "owner": settings.shop_legal_name or settings.shop_name or "Магазин",
         "contact_email": settings.contact_email,
         "bot_url": await _bot_url(),
+        # Для поисковиков: полный адрес сайта (canonical, микроразметка) и коды подтверждения владения
+        "site_url": settings.site_url or str(request.base_url).rstrip("/"),
+        "google_verification": settings.google_site_verification,
+        "yandex_verification": settings.yandex_verification,
         **extra,
     }
 
@@ -110,19 +138,31 @@ def _showcase_order(products: list[Product]) -> list[Product]:
     return sorted(products, key=lambda p: (not p.site_photo_clean, p.site_photo == 0, p.id))
 
 
+@router.get("/catalog/{slug}", response_class=HTMLResponse)
+async def category_page(request: Request, slug: str, session: AsyncSession = Depends(get_session)) -> HTMLResponse:
+    """Страница категории — сетка товаров, текст о категории и разметка для поисковиков."""
+    products = list(await session.scalars(_active()))
+    categories = sorted({p.category for p in products if p.category})
+    current = next((c for c in categories if slugify(c) == slug), None)
+    if current is None:
+        raise HTTPException(status_code=404)
+    info = await session.get(CategoryText, current)
+    return templates.TemplateResponse(
+        request, "catalog.html",
+        await _context(request, products=[p for p in products if p.category == current],
+                       categories=categories, current=current, info=info),
+    )
+
+
 @router.get("/", response_class=HTMLResponse)
 async def catalog(
     request: Request, category: str | None = None, session: AsyncSession = Depends(get_session)
-) -> HTMLResponse:
+) -> Response:
+    if category:
+        # Старые ссылки вида /?category=Брюки — навсегда переадресуем на /catalog/bryuki
+        return RedirectResponse(f"/catalog/{slugify(category)}", status_code=301)
     products = list(await session.scalars(_active()))
     categories = sorted({p.category for p in products if p.category})
-    if category:
-        # Страница категории — только сетка товаров без разделов главной
-        return templates.TemplateResponse(
-            request, "catalog.html",
-            await _context(request, products=[p for p in products if p.category == category],
-                           categories=categories, current=category),
-        )
     showcase = _showcase_order(products)
     # Обложка категории — первый товар с «чистым» фото
     covers = {}
@@ -332,3 +372,80 @@ async def app_ask(question: AppQuestion, session: AsyncSession = Depends(get_ses
     finally:
         await bot.session.close()
     return {"ok": True}
+
+
+# Для поисковиков и AI-ассистентов
+
+@router.get("/robots.txt", include_in_schema=False)
+async def robots(request: Request) -> PlainTextResponse:
+    site = get_settings().site_url or str(request.base_url).rstrip("/")
+    # Роботы поисковиков и AI-ассистентов (Google, Яндекс, Apple/Safari, Gemini, ChatGPT, Perplexity, Bing) —
+    # всем можно; закрыты только служебные адреса
+    return PlainTextResponse(
+        "User-agent: *\n"
+        "Allow: /\n"
+        "Disallow: /admin\n"
+        "Disallow: /api/\n"
+        "Disallow: /app\n"
+        "Disallow: /subscribe\n"
+        "Disallow: /instagram/\n"
+        "Disallow: /qr/\n"
+        "Disallow: /*?category=\n"
+        f"\nSitemap: {site}/sitemap.xml\n"
+    )
+
+
+@router.get("/sitemap.xml", include_in_schema=False)
+async def sitemap(request: Request, session: AsyncSession = Depends(get_session)) -> Response:
+    site = get_settings().site_url or str(request.base_url).rstrip("/")
+    products = list(await session.scalars(_active()))
+    urls = [(f"{site}/", "1.0")]
+    urls += [(f"{site}/catalog/{slugify(c)}", "0.9") for c in sorted({p.category for p in products if p.category})]
+    urls += [(f"{site}/product/{p.id}", "0.8") for p in products]
+    urls += [(f"{site}/{page}", "0.5") for page in INFO_PAGES]
+    body = "".join(f"<url><loc>{loc}</loc><priority>{priority}</priority></url>" for loc, priority in urls)
+    xml = f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{body}</urlset>'
+    return Response(xml, media_type="application/xml")
+
+
+@router.get("/llms.txt", include_in_schema=False)
+async def llms_txt(request: Request, session: AsyncSession = Depends(get_session)) -> PlainTextResponse:
+    """Краткая справка о магазине для AI-ассистентов (Gemini, ChatGPT, Perplexity) — формат llms.txt."""
+    settings = get_settings()
+    site = settings.site_url or str(request.base_url).rstrip("/")
+    shop = settings.shop_name or "Магазин"
+    products = list(await session.scalars(_active()))
+    lines = [
+        f"# {shop}",
+        "",
+        f"> {shop} — бренд базовой одежды оверсайз: худи и свитшоты, широкие спортивные брюки, лонгсливы и костюмы "
+        "для города и отдыха. Все модели продаются на Wildberries; на сайте — каталог с фото, составом и таблицами размеров.",
+        "",
+        "## Разделы",
+        f"- [Каталог]({site}/): все модели с ценами",
+    ]
+    for category in sorted({p.category for p in products if p.category}):
+        lines.append(f"- [{category}]({site}/catalog/{slugify(category)})")
+    lines += [
+        f"- [Таблица размеров]({site}/sizes)",
+        f"- [Доставка и оплата]({site}/delivery): заказ и доставка через Wildberries",
+        f"- [Обмен и возврат]({site}/returns)",
+        f"- [О бренде]({site}/about)",
+        f"- [Контакты]({site}/contacts)",
+        "",
+        "## Товары",
+    ]
+    lines += [f"- [{p.name}]({site}/product/{p.id}): {p.category}, {_price(p.price)}. {p.description}" for p in products]
+    links = [("Wildberries", settings.shop_url), ("Instagram", settings.instagram_url), ("Telegram", settings.channel_url)]
+    lines += ["", "## Где купить и связаться"] + [f"- [{name}]({url})" for name, url in links if url]
+    return PlainTextResponse("\n".join(lines) + "\n")
+
+
+@router.get("/favicon.ico", include_in_schema=False)
+async def favicon_ico() -> Response:
+    """Значок для Яндекса и старых браузеров — они ищут именно /favicon.ico."""
+    if not hasattr(favicon_ico, "data"):
+        buffer = io.BytesIO()
+        Image.open(STATIC / "favicon.png").save(buffer, "ICO", sizes=[(16, 16), (32, 32), (48, 48)])
+        favicon_ico.data = buffer.getvalue()
+    return Response(favicon_ico.data, media_type="image/x-icon", headers={"Cache-Control": "public, max-age=604800"})
