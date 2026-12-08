@@ -60,17 +60,19 @@ async def basket_for(http: aiohttp.ClientSession, article: int) -> int | None:
     return basket
 
 
-async def product_photo(article: int) -> bytes | None:
-    """JPEG главного фото товара или None, если фото найти не удалось."""
+async def product_photo(article: int, number: int = 1) -> bytes | None:
+    """JPEG фото товара (по умолчанию главного) или None, если фото найти не удалось."""
     try:
         async with aiohttp.ClientSession(timeout=TIMEOUT) as http:
             basket = _baskets.get(article) or await _find_basket(http, article)
             if basket is None:
                 logger.warning("WB photo not found for article %s", article)
                 return None
-            async with http.get(_url(article, basket)) as response:
+            async with http.get(_url(article, basket, number)) as response:
                 if response.status != 200:
-                    _baskets.pop(article, None)
+                    # Нет первого фото — значит, сменился сервер; нет N-го — просто у карточки меньше фото
+                    if number == 1:
+                        _baskets.pop(article, None)
                     return None
                 webp = await response.read()
             _baskets[article] = basket

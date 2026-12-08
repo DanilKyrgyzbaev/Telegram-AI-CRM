@@ -12,7 +12,7 @@ h2 { font-size: 18px; margin: 28px 0 12px; }
 .card { display: flex; flex-direction: column; gap: 6px; }
 {% endblock %}
 {% block content %}
-{% if product.wb_article %}<img class="photo" src="/media/products/{{ product.id }}.jpg" alt="{{ product.name }}">{% else %}<div class="photo"></div>{% endif %}
+{% if product.wb_article %}<img class="photo" src="/media/products/{{ product.id }}.jpg?v={{ product.site_photo }}" alt="{{ product.name }}">{% else %}<div class="photo"></div>{% endif %}
 <p class="cat muted">{{ product.category or "" }}</p>
 <h1>{{ product.name }}</h1>
 <div class="price">{{ product.price | price }}</div>
@@ -28,7 +28,7 @@ h2 { font-size: 18px; margin: 28px 0 12px; }
 <div class="similar">
   {% for p in similar %}
   <a class="card" href="/app/product/{{ p.id }}">
-    {% if p.wb_article %}<img class="photo" src="/media/products/{{ p.id }}.jpg" alt="" loading="lazy">{% else %}<div class="photo"></div>{% endif %}
+    {% if p.wb_article %}<img class="photo" src="/media/products/{{ p.id }}.jpg?v={{ p.site_photo }}" alt="" loading="lazy">{% else %}<div class="photo"></div>{% endif %}
     <span class="name">{{ p.name }}</span>
     <span class="price">{{ p.price | price }}</span>
   </a>

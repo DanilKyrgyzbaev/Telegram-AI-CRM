@@ -1,0 +1,22 @@
+{% extends "info/page.html" %}
+{% block page_style %}
+.page { max-width: 980px; }
+.table-wrap { overflow-x: auto; margin: 0 0 12px; }
+table { border-collapse: collapse; width: 100%; font-size: 15px; }
+th, td { padding: 11px 12px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+th { font-size: 12px; font-weight: 600; letter-spacing: .06em; color: var(--muted); }
+{% endblock %}
+{% block page %}
+<p>Размеры у моделей {{ shop }} соответствуют таблицам в карточках Wildberries. Ниже — ориентиры по категориям; точную таблицу конкретной модели смотрите на её странице. Крой оверсайз — если любите посадку по фигуре, берите на размер меньше.</p>
+{% for category, table in charts.items() %}
+<h2>{{ category }}</h2>
+<div class="table-wrap"><table>
+  <tr>{% for h in table[0] %}<th>{{ h }}</th>{% endfor %}</tr>
+  {% for row in table[1] %}<tr>{% for cell in row %}<td>{{ cell }}</td>{% endfor %}</tr>{% endfor %}
+</table></div>
+{% else %}
+<p>Таблицы размеров появятся здесь, как только будут загружены с Wildberries.</p>
+{% endfor %}
+<div class="note">Сомневаетесь? Напишите в Telegram-бот рост, вес и желаемую посадку — он подберёт размер для конкретной модели.</div>
+{% if bot_url %}<div class="btns"><a class="btn btn-dark" href="{{ bot_url }}" target="_blank" rel="noopener">Подобрать размер</a></div>{% endif %}
+{% endblock %}

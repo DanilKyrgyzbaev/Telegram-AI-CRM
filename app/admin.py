@@ -17,10 +17,11 @@ from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
 
 from app.ai.catalog import product_draft
+from app.ai.photo_picker import pick_site_photo
 from app.ai.posts import RUBRICS
 from app.config import get_settings
 from app.db import SessionLocal, engine
-from app.models import Broadcast, Campaign, ChannelPost, Client, Discount, Message, Product, Purchase
+from app.models import Broadcast, Campaign, ChannelPost, Client, Discount, Message, Product, Purchase, Subscriber
 from app.services.broadcasts import format_local, local_tz, utcnow
 from app.services.channel_posts import STATUS_LABELS, create_auto_post, start_generation
 from app.services.content_plan import create_day_drafts, week_plan
@@ -113,6 +114,7 @@ class ProductAdmin(ModelView, model=Product):
         Product.name: "Название", Product.category: "Категория", Product.description: "Описание",
         Product.price: "Цена", Product.wb_article: "Артикул WB", Product.is_active: "В продаже",
         Product.specs: "Характеристики (с WB)", Product.size_chart: "Размеры (с WB)", "sizes": "Размеры",
+        Product.site_photo: "Фото для сайта (№)", Product.site_photo_clean: "Фото без надписей",
     }
     column_formatters = {
         "sizes": lambda m, a: ", ".join(line.split(":")[0] for line in m.size_chart.splitlines()) or "—",
@@ -125,7 +127,7 @@ class ProductAdmin(ModelView, model=Product):
     column_sortable_list = [Product.id, Product.name, Product.category, Product.price]
     form_columns = [
         Product.name, Product.category, Product.price, Product.wb_article, Product.description, Product.is_active,
-        Product.specs, Product.size_chart,
+        Product.specs, Product.size_chart, Product.site_photo, Product.site_photo_clean,
     ]
     form_args = {
         "wb_article": {"description": "Артикул на Wildberries — под рекомендациями AI появится кнопка на этот товар."},
@@ -133,6 +135,10 @@ class ProductAdmin(ModelView, model=Product):
         "description": {"description": "Материал, цвет, с чем сочетается — AI использует это в рекомендациях."},
         "specs": {"description": "Заполняется с карточки WB кнопкой «🔄 Обновить с WB». Можно поправить вручную."},
         "size_chart": {"description": "Таблица размеров с WB — по ней AI называет покупателю точный размер."},
+        "site_photo": {"description": "Какое по счёту фото карточки WB показывать на сайте и в постах (лучше без "
+                       "надписей). 0 — первое. Подобрать автоматически — кнопка «🖼 Подобрать фото (AI)» в списке."},
+        "site_photo_clean": {"description": "Отметьте, если на фото нет надписей: такие фото сайт ставит на первый "
+                             "экран, в плитки категорий и в окно подписки."},
     }
     form_widget_args = {"description": {"rows": 5}, "specs": {"rows": 6}, "size_chart": {"rows": 6}}
 
@@ -159,6 +165,18 @@ class ProductAdmin(ModelView, model=Product):
             await session.commit()
         return RedirectResponse(request.url_for("admin:list", identity=self.identity), status_code=302)
 
+    @action(name="pick_photo", label="🖼 Подобрать фото (AI)",
+            confirmation_message="AI выберет для сайта фото без надписей — по 5–10 секунд на товар. Продолжить?")
+    async def pick_photo(self, request: Request) -> RedirectResponse:
+        ids = [int(pk) for pk in request.query_params.get("pks", "").split(",") if pk]
+        async with SessionLocal() as session:
+            for product_id in ids:
+                product = await session.get(Product, product_id)
+                if product is not None:
+                    await pick_site_photo(product)
+            await session.commit()
+        return RedirectResponse(request.url_for("admin:list", identity=self.identity), status_code=302)
+
     @action(name="qr", label="Скачать QR для упаковки", add_in_list=False)
     async def download_qr(self, request: Request) -> Response:
         product_id = int(request.query_params["pks"].split(",")[0])
@@ -171,6 +189,23 @@ class ProductAdmin(ModelView, model=Product):
             media_type="image/png",
             headers={"Content-Disposition": f'attachment; filename="qr-product-{product_id}.png"'},
         )
+
+
+class SubscriberAdmin(ModelView, model=Subscriber):
+    name = "Подписчик"
+    name_plural = "Подписчики с сайта"
+    icon = "fa-solid fa-envelope"
+    column_list = [Subscriber.id, Subscriber.email, Subscriber.gender, Subscriber.created_at]
+    column_labels = {Subscriber.email: "Email", Subscriber.gender: "Пол", Subscriber.created_at: "Подписался"}
+    column_formatters = {
+        Subscriber.gender: lambda m, a: {"female": "женский", "male": "мужской"}.get(m.gender, "—"),
+        Subscriber.created_at: lambda m, a: _local(m, "created_at"),
+    }
+    column_searchable_list = [Subscriber.email]
+    column_default_sort = (Subscriber.id, True)
+    can_create = False
+    can_edit = False
+    can_export = True
 
 
 class AddFromWbView(BaseView):
@@ -213,6 +248,8 @@ class AddFromWbView(BaseView):
                 wb_article=article, specs=card.specs, size_chart=card.size_chart,
             )
             session.add(product)
+            # Фото для сайта без надписей — сразу, чтобы новинка на сайте выглядела аккуратно
+            await pick_site_photo(product)
             await session.commit()
         # Как и при создании вручную — AI пишет пост о новинке для канала
         await create_auto_post(product_id=product.id)
@@ -552,6 +589,6 @@ def setup_admin(app: FastAPI) -> None:
     )
     for view in (
         ClientAdmin, MessageAdmin, PurchaseAdmin, ProductAdmin, AddFromWbView,
-        DiscountAdmin, CampaignAdmin, BroadcastAdmin, ChannelPostAdmin, ContentPlanView,
+        DiscountAdmin, CampaignAdmin, BroadcastAdmin, ChannelPostAdmin, ContentPlanView, SubscriberAdmin,
     ):
         admin.add_view(view)

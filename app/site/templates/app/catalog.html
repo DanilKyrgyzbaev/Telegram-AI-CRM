@@ -25,7 +25,7 @@
 <div class="grid" id="grid">
   {% for p in products %}
   <a class="card" href="/app/product/{{ p.id }}" data-category="{{ p.category or '' }}" data-name="{{ (p.name ~ ' ' ~ (p.category or '')) | lower }}">
-    {% if p.wb_article %}<img class="photo" src="/media/products/{{ p.id }}.jpg" alt="" loading="lazy">{% else %}<div class="photo"></div>{% endif %}
+    {% if p.wb_article %}<img class="photo" src="/media/products/{{ p.id }}.jpg?v={{ p.site_photo }}" alt="" loading="lazy">{% else %}<div class="photo"></div>{% endif %}
     <span class="name">{{ p.name }}</span>
     <span class="price">{{ p.price | price }}</span>
   </a>
