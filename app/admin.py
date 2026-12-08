@@ -62,7 +62,11 @@ def post_about(post: ChannelPost) -> str:
         about = f"🆕 {post.product}"
     else:
         about = f"🎁 {post.discount.code}" if post.discount else "—"
-    return f"📱 сторис · {post.product}" if post.kind == "story" else about
+    if post.kind == "story":
+        return f"📱 сторис · {post.product}"
+    if post.kind == "reel":
+        return f"🎬 Reels · {post.product}"
+    return about
 
 
 def _local(model: Any, attr: str) -> str:
@@ -391,7 +395,7 @@ class ChannelPostAdmin(ModelView, model=ChannelPost):
     column_default_sort = (ChannelPost.id, True)
     column_formatters = {
         ChannelPost.status: lambda m, a: STATUS_LABELS.get(m.status, m.status),
-        ChannelPost.kind: lambda m, a: "📱 сторис" if m.kind == "story" else "📝 пост",
+        ChannelPost.kind: lambda m, a: {"story": "📱 сторис", "reel": "🎬 Reels"}.get(m.kind, "📝 пост"),
         "about": lambda m, a: post_about(m),
         ChannelPost.text: lambda m, a: m.text if len(m.text) <= 100 else m.text[:100] + "…",
         ChannelPost.scheduled_at: lambda m, a: _local(m, "scheduled_at"),
@@ -515,6 +519,7 @@ class ContentPlanView(BaseView):
             "time": lambda value: format_local(value, "%H:%M"),
             "auto": settings.content_plan_enabled, "drafts_time": settings.content_drafts_time,
             "post_time": settings.content_post_time, "story_time": settings.content_story_time,
+            "reel_time": settings.content_reel_time,
         })
 
 

@@ -63,6 +63,11 @@ def story_image_url(post_id: int) -> str | None:
     return f"https://{domain}/media/stories/{post_id}.jpg" if domain else None
 
 
+def reel_video_url(post_id: int) -> str | None:
+    domain = get_settings().domain
+    return f"https://{domain}/media/reels/{post_id}.mp4" if domain else None
+
+
 def product_image_url(product: Product) -> str | None:
     """Публичная ссылка на фото товара с нашего сервера — Instagram скачивает картинку сам."""
     domain = get_settings().domain
@@ -132,7 +137,16 @@ async def publish_story(image_url: str) -> str:
     return await _publish({"image_url": image_url, "media_type": "STORIES"})
 
 
-async def _publish(params: dict) -> str:
+async def publish_reel(video_url: str, caption: str) -> str:
+    """Публикует Reels (видео 9:16, показывается и в ленте) и возвращает его ID."""
+    return await _publish(
+        {"video_url": video_url, "media_type": "REELS", "caption": caption[:CAPTION_LIMIT], "share_to_feed": "true"},
+        # Видео Instagram скачивает и перекодирует дольше фото — ждём до ~3 минут
+        checks=36, check_every=5,
+    )
+
+
+async def _publish(params: dict, checks: int = 10, check_every: int = 3) -> str:
     try:
         container = await _request("POST", f"{_account()}/media", params=params)
     except InstagramError:
@@ -141,13 +155,13 @@ async def _publish(params: dict) -> str:
         await asyncio.sleep(RETRY_DELAY)
         container = await _request("POST", f"{_account()}/media", params=params)
     # Instagram скачивает и обрабатывает фото не мгновенно — ждём готовности контейнера
-    for _ in range(10):
+    for _ in range(checks):
         status = await _request("GET", container["id"], params={"fields": "status_code"})
         if status.get("status_code") == "FINISHED":
             break
         if status.get("status_code") == "ERROR":
-            raise InstagramError("Instagram не смог обработать фото")
-        await asyncio.sleep(3)
+            raise InstagramError("Instagram не смог обработать фото или видео")
+        await asyncio.sleep(check_every)
     published = await _request("POST", f"{_account()}/media_publish", params={"creation_id": container["id"]})
     return published["id"]
 

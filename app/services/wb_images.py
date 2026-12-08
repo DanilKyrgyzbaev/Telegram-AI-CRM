@@ -23,10 +23,10 @@ _baskets: dict[int, int] = {}
 _search_limit = asyncio.Semaphore(2)
 
 
-def _url(article: int, basket: int) -> str:
+def _url(article: int, basket: int, number: int = 1) -> str:
     return (
         f"https://basket-{basket:02d}.wbbasket.ru/vol{article // 100000}/part{article // 1000}"
-        f"/{article}/images/big/1.webp"
+        f"/{article}/images/big/{number}.webp"
     )
 
 
@@ -78,7 +78,30 @@ async def product_photo(article: int) -> bytes | None:
         logger.exception("WB photo download failed for article %s", article)
         return None
 
+    return _to_jpeg(webp)
+
+
+def _to_jpeg(webp: bytes) -> bytes:
     # WB отдаёт WebP, а Telegram надёжно показывает как фото JPEG
     buffer = io.BytesIO()
     Image.open(io.BytesIO(webp)).convert("RGB").save(buffer, "JPEG", quality=90)
     return buffer.getvalue()
+
+
+async def product_photos(article: int, limit: int) -> list[bytes]:
+    """Первые фото карточки товара по порядку (JPEG) — для Reels. Пустой список, если фото не нашлись."""
+    photos: list[bytes] = []
+    try:
+        async with aiohttp.ClientSession(timeout=TIMEOUT) as http:
+            basket = await basket_for(http, article)
+            if basket is None:
+                return []
+            for number in range(1, limit + 1):
+                async with http.get(_url(article, basket, number)) as response:
+                    # Фото у карточки идут подряд: первое отсутствующее — значит, больше нет
+                    if response.status != 200:
+                        break
+                    photos.append(_to_jpeg(await response.read()))
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        logger.exception("WB photos download failed for article %s", article)
+    return photos

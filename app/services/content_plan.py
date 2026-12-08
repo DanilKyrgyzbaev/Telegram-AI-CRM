@@ -1,4 +1,4 @@
-"""Ежедневный контент-план: каждое утро AI готовит пост и сторис, админ одобряет их в боте."""
+"""Ежедневный контент-план: каждое утро AI готовит пост, сторис и (если включено) Reels, админ одобряет их в боте."""
 
 import logging
 from dataclasses import dataclass
@@ -34,7 +34,7 @@ def _planned_utc(day: date, at: str) -> datetime | None:
     return utc if utc > utcnow() else None
 
 
-async def _products_by_freshness(session: AsyncSession) -> list[Product]:
+async def products_by_freshness(session: AsyncSession) -> list[Product]:
     """Товары с фото на WB: сначала те, о которых дольше всего (или никогда) не писали."""
     last_featured = (
         select(ChannelPost.product_id, func.max(ChannelPost.created_at).label("last"))
@@ -53,7 +53,7 @@ async def _products_by_freshness(session: AsyncSession) -> list[Product]:
 async def create_day_drafts(session: AsyncSession, day: date) -> list[int]:
     """Создаёт записи поста и сторис на день (без текста — его потом пишет AI). Возвращает их ID."""
     settings = get_settings()
-    products = await _products_by_freshness(session)
+    products = await products_by_freshness(session)
     if not products:
         logger.warning("Content plan: нет активных товаров с артикулом WB")
         return []
@@ -71,9 +71,16 @@ async def create_day_drafts(session: AsyncSession, day: date) -> list[int]:
         kind="story", rubric="story", status="generating", product_id=products[min(1, len(products) - 1)].id,
         planned_at=_planned_utc(day, settings.content_story_time),
     )
-    session.add_all([post, story])
+    drafts = [post, story]
+    # Reels — про третий товар (если товаров меньше — по кругу)
+    if settings.content_reel_time:
+        drafts.append(ChannelPost(
+            kind="reel", rubric="reel", status="generating", product_id=products[min(2, len(products) - 1)].id,
+            planned_at=_planned_utc(day, settings.content_reel_time),
+        ))
+    session.add_all(drafts)
     await session.commit()
-    return [post.id, story.id]
+    return [draft.id for draft in drafts]
 
 
 async def create_daily_drafts(bot: Bot, day: date | None = None) -> list[int]:

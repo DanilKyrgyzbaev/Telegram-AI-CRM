@@ -20,6 +20,9 @@ services:
     environment:
       # В .env для локальной разработки указан localhost — в Docker база живёт в контейнере db
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+    # Видео Reels: собирает бот, а Instagram скачивает через сайт — папка общая
+    volumes:
+      - media:/app/var/media
     command: sh -c "alembic upgrade head && uvicorn app.api.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips='*'"
     # Только для самого сервера: снаружи админка открывается через Caddy (HTTPS) или SSH-туннель
     ports:
@@ -39,6 +42,8 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
     command: python -m app.bot.main
+    volumes:
+      - media:/app/var/media
     # Ждём, пока api применит миграции базы
     depends_on:
       api:
@@ -62,3 +67,4 @@ services:
 volumes:
   pgdata:
   caddy_data:
+  media:
