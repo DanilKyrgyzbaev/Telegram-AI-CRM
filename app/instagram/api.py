@@ -63,6 +63,11 @@ def story_image_url(post_id: int) -> str | None:
     return f"https://{domain}/media/stories/{post_id}.jpg" if domain else None
 
 
+def post_card_url(post_id: int) -> str | None:
+    domain = get_settings().domain
+    return f"https://{domain}/media/posts/{post_id}.jpg" if domain else None
+
+
 def reel_video_url(post_id: int) -> str | None:
     domain = get_settings().domain
     return f"https://{domain}/media/reels/{post_id}.mp4" if domain else None
