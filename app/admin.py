@@ -91,8 +91,9 @@ class ClientAdmin(ModelView, model=Client):
         Client.full_name: "Имя", Client.username: "Username", Client.source: "Источник",
         Client.subscribed: "Подписан", Client.is_blocked: "Заблокировал бота",
         Client.created_at: "Создан", Client.telegram_id: "Telegram ID", Client.instagram_id: "Instagram ID",
+        Client.whatsapp_id: "WhatsApp",
     }
-    column_searchable_list = [Client.full_name, Client.username, Client.telegram_id]
+    column_searchable_list = [Client.full_name, Client.username, Client.telegram_id, Client.whatsapp_id]
     column_filters = [
         AllUniqueStringValuesFilter(Client.source, title="Источник"),
         BooleanFilter(Client.subscribed, title="Подписан"),

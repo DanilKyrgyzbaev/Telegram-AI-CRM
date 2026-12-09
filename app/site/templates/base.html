@@ -24,7 +24,7 @@
 <script type="application/ld+json">{{ {
   "@context": "https://schema.org", "@type": "Organization", "name": shop, "url": site_url ~ "/",
   "logo": site_url ~ "/logo.png",
-  "sameAs": [instagram_url, channel_url, shop_url] | select | list,
+  "sameAs": [instagram_url, channel_url, shop_url, whatsapp_url] | select | list,
 } | tojson }}</script>
 {% block jsonld %}{% endblock %}
 <link rel="icon" href="/favicon.png?v=2" type="image/png">
@@ -223,6 +223,7 @@ footer .subscribe .btn:hover { background: transparent; color: #f7f3ee; }
     {% if bot_url %}<a href="{{ bot_url }}" target="_blank" rel="noopener">Telegram-бот</a>{% endif %}
     {% if channel_url %}<a href="{{ channel_url }}" target="_blank" rel="noopener">Telegram-канал</a>{% endif %}
     {% if instagram_url %}<a href="{{ instagram_url }}" target="_blank" rel="noopener">Instagram</a>{% endif %}
+    {% if whatsapp_url %}<a href="{{ whatsapp_url }}" target="_blank" rel="noopener">WhatsApp</a>{% endif %}
     {% if shop_url %}<a href="{{ shop_url }}" target="_blank" rel="noopener">Мы на Wildberries</a>{% endif %}
   </div>
 </div>
@@ -279,6 +280,7 @@ footer .subscribe .btn:hover { background: transparent; color: #f7f3ee; }
         <li><a href="/contacts">Контакты</a></li>
         {% if channel_url %}<li><a href="{{ channel_url }}" target="_blank" rel="noopener">Telegram-канал</a></li>{% endif %}
         {% if instagram_url %}<li><a href="{{ instagram_url }}" target="_blank" rel="noopener">Instagram</a></li>{% endif %}
+        {% if whatsapp_url %}<li><a href="{{ whatsapp_url }}" target="_blank" rel="noopener">WhatsApp</a></li>{% endif %}
         {% if shop_url %}<li><a href="{{ shop_url }}" target="_blank" rel="noopener">Мы на Wildberries</a></li>{% endif %}
       </ul></div>
     </div>

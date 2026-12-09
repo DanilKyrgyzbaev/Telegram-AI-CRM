@@ -32,3 +32,12 @@ async def get_or_create_instagram_client(
         session.add(client)
         await session.commit()
     return client
+
+
+async def get_or_create_whatsapp_client(session: AsyncSession, whatsapp_id: str, full_name: str) -> Client:
+    client = await session.scalar(select(Client).where(Client.whatsapp_id == whatsapp_id))
+    if client is None:
+        client = Client(whatsapp_id=whatsapp_id, full_name=full_name, username=None, source="whatsapp")
+        session.add(client)
+        await session.commit()
+    return client

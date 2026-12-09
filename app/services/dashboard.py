@@ -11,7 +11,7 @@ from app.services.broadcasts import local_tz, utcnow
 from app.services.promo import current_promo
 
 # Как источник клиента выглядит в сводке
-SOURCE_LABELS = {"qr": "QR с упаковки", "site": "Сайт", "app": "Каталог в Telegram", "instagram": "Instagram"}
+SOURCE_LABELS = {"qr": "QR с упаковки", "site": "Сайт", "app": "Каталог в Telegram", "instagram": "Instagram", "whatsapp": "WhatsApp"}
 LATEST_MESSAGES = 6
 
 
