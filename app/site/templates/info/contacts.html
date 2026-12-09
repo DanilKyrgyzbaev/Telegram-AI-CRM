@@ -5,6 +5,7 @@
 <ul>
   {% if bot_url %}<li>Telegram-бот: <a href="{{ bot_url }}" target="_blank" rel="noopener">{{ bot_url | replace("https://", "") | replace("?start=site", "") }}</a></li>{% endif %}
   {% if instagram_url %}<li>Instagram: <a href="{{ instagram_url }}" target="_blank" rel="noopener">{{ instagram_url | replace("https://www.instagram.com/", "@") | replace("/", "") }}</a></li>{% endif %}
+  {% if whatsapp_url %}<li>WhatsApp: <a href="{{ whatsapp_url }}" target="_blank" rel="noopener">{{ whatsapp_number }}</a></li>{% endif %}
   {% if channel_url %}<li>Telegram-канал: <a href="{{ channel_url }}" target="_blank" rel="noopener">{{ channel_url | replace("https://", "") }}</a></li>{% endif %}
   {% if contact_email %}<li>Email: <a href="mailto:{{ contact_email }}">{{ contact_email }}</a></li>{% endif %}
   {% if shop_url %}<li>Магазин на Wildberries: <a href="{{ shop_url }}" target="_blank" rel="noopener">все товары {{ shop }}</a></li>{% endif %}

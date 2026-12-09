@@ -21,10 +21,12 @@ class Client(Base):
     __tablename__ = "clients"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    # Клиент пишет либо в Telegram, либо в Instagram Direct — заполнен один из ID
+    # Клиент пишет в Telegram, Instagram Direct или WhatsApp — заполнен один из ID
     telegram_id: Mapped[int | None] = mapped_column(BigInteger, unique=True, index=True)
     # Instagram-scoped ID (IGSID) — по нему отвечаем в Direct
     instagram_id: Mapped[str | None] = mapped_column(String(64), unique=True, index=True)
+    # Номер WhatsApp (wa_id, только цифры) — по нему отвечаем в WhatsApp
+    whatsapp_id: Mapped[str | None] = mapped_column(String(32), unique=True, index=True)
     username: Mapped[str | None] = mapped_column(String(64))
     full_name: Mapped[str] = mapped_column(String(255))
     # Метка рекламной кампании из deep-link: t.me/bot?start=<utm>; клиенты из Instagram — «instagram»

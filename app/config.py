@@ -53,6 +53,13 @@ class Settings(BaseSettings):
     # graph.instagram.com — токен входа через Instagram (60 дней, продлевается сам);
     # graph.facebook.com — бессрочный токен системного пользователя (единый вход, новые приложения Meta)
     instagram_graph_host: str = "graph.instagram.com"
+    # WhatsApp Cloud API (то же приложение Meta). Пусто — интеграция выключена
+    whatsapp_phone_number_id: str = ""
+    whatsapp_access_token: str = ""
+    # Любая строка; та же вписывается в настройках webhook WhatsApp в кабинете Meta
+    whatsapp_verify_token: str = ""
+    # Номер для покупателей в международном формате (+996…) — ссылка wa.me на сайте и в ответах AI
+    whatsapp_number: str = ""
     database_url: str = "postgresql+asyncpg://crm:crm@localhost:5432/crm"
     ai_model: str = "claude-opus-5-5"
     admin_api_key: str = ""
@@ -94,7 +101,18 @@ class Settings(BaseSettings):
             lines.append(f"- Telegram-канал: {self.channel_url}")
         if self.instagram_url:
             lines.append(f"- Instagram: {self.instagram_url}")
+        if url := self.whatsapp_url:
+            lines.append(f"- WhatsApp: {url}")
         return "\n".join(lines) or "—"
+
+    @property
+    def whatsapp_url(self) -> str | None:
+        digits = "".join(c for c in self.whatsapp_number if c.isdigit())
+        return f"https://wa.me/{digits}" if digits else None
+
+    @property
+    def whatsapp_enabled(self) -> bool:
+        return bool(self.whatsapp_phone_number_id and self.whatsapp_access_token)
 
     @property
     def instagram_enabled(self) -> bool:

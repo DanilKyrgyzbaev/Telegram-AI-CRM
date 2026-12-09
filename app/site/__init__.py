@@ -118,6 +118,8 @@ async def _context(request: Request, **extra) -> dict:
         "shop_url": settings.shop_url,
         "channel_url": settings.channel_url,
         "instagram_url": settings.instagram_url,
+        "whatsapp_url": settings.whatsapp_url,
+        "whatsapp_number": settings.whatsapp_number,
         "owner": settings.shop_legal_name or settings.shop_name or "Магазин",
         "contact_email": settings.contact_email,
         "bot_url": await _bot_url(),
@@ -389,6 +391,7 @@ async def robots(request: Request) -> PlainTextResponse:
         "Disallow: /app\n"
         "Disallow: /subscribe\n"
         "Disallow: /instagram/\n"
+        "Disallow: /whatsapp/\n"
         "Disallow: /qr/\n"
         "Disallow: /*?category=\n"
         f"\nSitemap: {site}/sitemap.xml\n"
@@ -436,7 +439,8 @@ async def llms_txt(request: Request, session: AsyncSession = Depends(get_session
         "## Товары",
     ]
     lines += [f"- [{p.name}]({site}/product/{p.id}): {p.category}, {_price(p.price)}. {p.description}" for p in products]
-    links = [("Wildberries", settings.shop_url), ("Instagram", settings.instagram_url), ("Telegram", settings.channel_url)]
+    links = [("Wildberries", settings.shop_url), ("Instagram", settings.instagram_url), ("Telegram", settings.channel_url),
+             ("WhatsApp", settings.whatsapp_url)]
     lines += ["", "## Где купить и связаться"] + [f"- [{name}]({url})" for name, url in links if url]
     return PlainTextResponse("\n".join(lines) + "\n")
 
