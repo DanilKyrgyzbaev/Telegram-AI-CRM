@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
 from app.models import ChannelPost, Product
+from app.services.post_card import post_card
 from app.services.reel_video import ReelError, reel_video
 from app.services.story_image import story_image
 from app.services.wb_images import product_photo
@@ -94,6 +95,16 @@ async def story_picture(post_id: int, session: AsyncSession = Depends(get_sessio
     """Картинка сторис: Instagram скачивает её при публикации."""
     post = await session.get(ChannelPost, post_id)
     picture = await story_image(post) if post and post.kind == "story" else None
+    if picture is None:
+        raise HTTPException(status_code=404)
+    return Response(picture, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@router.get("/media/posts/{post_id}.jpg")
+async def post_picture(post_id: int, session: AsyncSession = Depends(get_session)) -> Response:
+    """Фирменная карточка поста без товара: Instagram скачивает её при публикации."""
+    post = await session.get(ChannelPost, post_id)
+    picture = post_card(post) if post and post.kind == "post" and post.product_id is None else None
     if picture is None:
         raise HTTPException(status_code=404)
     return Response(picture, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})

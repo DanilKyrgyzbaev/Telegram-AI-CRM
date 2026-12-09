@@ -248,19 +248,27 @@ async def publish(bot: Bot, session: AsyncSession, post: ChannelPost) -> bool:
 
 
 async def publish_instagram(session: AsyncSession, post: ChannelPost) -> str | None:
-    """Копия поста про товар в Instagram. Возвращает строку для отчёта админу или None, если не публиковали."""
-    if not get_settings().instagram_enabled or post.product is None:
+    """Копия поста в Instagram. Возвращает строку для отчёта админу или None, если Instagram не подключён.
+
+    Пост про товар выходит с фото товара; пост без товара — с фирменной карточкой (Instagram не берёт пост без картинки).
+    """
+    if not get_settings().instagram_enabled:
         return None
     if post.kind == "reel":
+        if post.product is None:
+            return None
         media_url, text = instagram.reel_video_url(post.id), parse_reel(post.text)[1]
-    else:
+    elif post.product is not None:
         media_url, text = instagram.product_image_url(post.product), post.text
+    else:
+        media_url, text = instagram.post_card_url(post.id), post.text
     if media_url is None:
-        return None
+        return "⚠️ В Instagram не опубликован: нет картинки (у товара нет артикула WB или не задан DOMAIN)"
     # В Instagram нет HTML-разметки: снимаем теги, возвращаем экранированные символы
     caption = html.unescape(re.sub(r"<[^>]+>", "", text))
     # Ссылки в подписи Instagram не кликабельны — даём артикул для поиска на WB
-    caption += f"\n\n🛒 Артикул на Wildberries: {post.product.wb_article}"
+    if post.product is not None and post.product.wb_article:
+        caption += f"\n\n🛒 Артикул на Wildberries: {post.product.wb_article}"
     try:
         if post.kind == "reel":
             post.instagram_media_id = await instagram.publish_reel(media_url, caption)
