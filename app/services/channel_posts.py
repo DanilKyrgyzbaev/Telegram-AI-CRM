@@ -2,6 +2,7 @@
 
 import asyncio
 import html
+import json
 import logging
 import re
 
@@ -10,16 +11,18 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 from aiogram.types import Message as TgMessage
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.posts import RUBRICS, write_post
+from app.ai.series import episode_caption, parse_script, write_episode
 from app.config import get_settings
 from app.db import SessionLocal
 from app.instagram import api as instagram
 from app.models import ChannelPost
 from app.services.broadcasts import format_local, utcnow
 from app.services.reel_video import ReelError, parse_reel, reel_video
+from app.services.series_video import EpisodeError, episode_path, pending_script, render_episode, start_parts
 from app.services.story_image import story_image
 from app.services.wb_images import CAPTION_LIMIT, product_photo
 
@@ -34,7 +37,9 @@ STATUS_LABELS = {
     "failed": "ошибка",
 }
 
-KIND_LABELS = {"post": "пост", "story": "сторис", "reel": "Reels"}
+KIND_LABELS = {"post": "пост", "story": "сторис", "reel": "Reels", "episode": "серия", "ad": "рекламный ролик"}
+# Готовое AI-видео в папке серий: серия сериала или разовый рекламный ролик (его не переснимают кнопкой)
+VIDEO_KINDS = ("episode", "ad")
 
 # Ссылки на фоновые задачи, чтобы сборщик мусора не остановил их раньше времени
 _tasks: set[asyncio.Task] = set()
@@ -69,12 +74,14 @@ def admin_keyboard(post: ChannelPost) -> InlineKeyboardMarkup:
             text=f"🕙 Запланировать на {format_local(post.planned_at, '%d.%m в %H:%M')}",
             callback_data=f"post:schedule:{post.id}",
         )])
+    # Серию снимают заново вместе с видео — это платно; рекламный ролик снят по разовому сценарию — только удалить
+    second = [InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}")]
+    if post.kind != "ad":
+        rewrite = "🔄 Переснять (~$4)" if post.kind == "episode" else "🔄 Переписать"
+        second.insert(0, InlineKeyboardButton(text=rewrite, callback_data=f"post:rewrite:{post.id}"))
     rows += [
         [InlineKeyboardButton(text="📢 Опубликовать сейчас", callback_data=f"post:publish:{post.id}")],
-        [
-            InlineKeyboardButton(text="🔄 Переписать", callback_data=f"post:rewrite:{post.id}"),
-            InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}"),
-        ],
+        second,
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -82,6 +89,19 @@ def admin_keyboard(post: ChannelPost) -> InlineKeyboardMarkup:
 def describe(post: ChannelPost) -> str:
     """«пост #5» / «сторис #6» — для сообщений админу."""
     return f"{KIND_LABELS.get(post.kind, 'пост')} #{post.id}"
+
+
+async def _send_episode(bot: Bot, chat_id: int | str, post: ChannelPost) -> TgMessage:
+    """Видео серии с подписью и кнопками на WB. EpisodeError — серия ещё не снята."""
+    video = episode_path(post)
+    if not video.exists():
+        raise EpisodeError("Видео серии не найдено — нажмите «Переснять»")
+    caption = post.text if len(post.text) <= CAPTION_LIMIT else post.text[: CAPTION_LIMIT - 1] + "…"
+    return await bot.send_video(
+        chat_id, BufferedInputFile(video.read_bytes(), f"episode-{post.id}.mp4"),
+        caption=caption, parse_mode="HTML", reply_markup=post_keyboard(post),
+        width=1080, height=1920, supports_streaming=True,
+    )
 
 
 async def _send_reel(bot: Bot, chat_id: int | str, post: ChannelPost) -> TgMessage:
@@ -101,6 +121,8 @@ async def _send_post(bot: Bot, chat_id: int | str, post: ChannelPost) -> TgMessa
     """Пост про товар — фото товара с WB и текст подписью; иначе (или если фото не нашлось) — просто текст."""
     if post.kind == "reel":
         return await _send_reel(bot, chat_id, post)
+    if post.kind in VIDEO_KINDS:
+        return await _send_episode(bot, chat_id, post)
     if post.kind == "story":
         # Сторис уходит только в Instagram; админу показываем ту же картинку
         picture = await story_image(post)
@@ -133,6 +155,12 @@ async def send_draft_to_admins(bot: Bot, post: ChannelPost) -> None:
     """Черновик в личку админам: так он будет выглядеть в канале, плюс кнопки «Опубликовать» и т. д."""
     if post.kind == "story":
         title = f"📝 Черновик сторис #{post.id} для Instagram"
+    elif post.kind == "ad":
+        title = f"📣 Рекламный ролик #{post.id} для канала и Instagram. Посмотрите видео и решите"
+    elif post.kind == "episode":
+        script = parse_script(post)
+        title = (f"🎞 Серия {script.get('number', '?')} «{html.escape(script.get('title', ''))}» (#{post.id}) "
+                 "для канала и Instagram. Посмотрите видео и решите")
     elif post.kind == "reel":
         title = f"🎬 Черновик Reels #{post.id} для Instagram и канала (плашки и подпись можно поправить в админке)"
     else:
@@ -151,8 +179,64 @@ async def send_draft_to_admins(bot: Bot, post: ChannelPost) -> None:
             logger.exception("Не удалось отправить черновик поста %s админу %s", post.id, chat_id)
 
 
-async def generate(bot: Bot, post_id: int, autopublish: bool = False) -> None:
+async def _episode_failed(bot: Bot, post: ChannelPost, reason: str, has_video: bool) -> None:
+    rows = [[InlineKeyboardButton(text="🔁 Доснять (только недостающие сцены)", callback_data=f"post:retry:{post.id}")]]
+    rows.append([
+        InlineKeyboardButton(text="🔄 Переснять (~$4)", callback_data=f"post:rewrite:{post.id}"),
+        InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}"),
+    ])
+    note = "\nПрошлая версия серии осталась — её можно опубликовать из прошлого сообщения." if has_video else ""
+    await _notify_admins(
+        bot, f"⚠️ Серия #{post.id} не снята: {html.escape(reason)}\n"
+             f"Снятые сцены сохранены — «Доснять» доплатит только за недостающие.{note}",
+        InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+async def generate_episode(bot: Bot, post_id: int, retry: bool = False) -> None:
+    """AI пишет сценарий серии, fal.ai снимает видео, черновик приходит админам. Сам не публикуется никогда.
+
+    retry — доснять недостающие сцены прошлого сценария, не придумывая новый.
+    Прошлая версия серии (видео и подпись) заменяется только готовой новой.
+    """
+    async with SessionLocal() as session:
+        post = await session.get(ChannelPost, post_id)
+        if post is None:
+            return
+        has_video = episode_path(post).exists()
+        # Статус для неудачи: если прошлая версия есть, её всё ещё можно опубликовать
+        fallback = "draft" if has_video else "failed"
+        script = pending_script(post) if retry else None
+        if script is None:
+            script = await write_episode(session, post)
+            if script is None:
+                post.status, post.error = fallback, "AI не написал сценарий"
+                await session.commit()
+                await _notify_admins(bot, f"⚠️ AI не написал сценарий серии #{post_id} — попробуйте «Переснять».")
+                return
+            start_parts(post, script)
+        try:
+            await render_episode(post, script)
+        except EpisodeError as e:
+            post.status, post.error = fallback, str(e)
+            await session.commit()
+            await _episode_failed(bot, post, str(e), has_video)
+            return
+        post.script = json.dumps(script, ensure_ascii=False)
+        post.text = episode_caption(script)
+        post.status, post.error = "draft", None
+        await session.commit()
+    await send_draft_to_admins(bot, post)
+
+
+async def generate(bot: Bot, post_id: int, autopublish: bool = False, retry: bool = False) -> None:
     """AI пишет текст поста. Дальше — в очередь на публикацию или черновиком админам."""
+    async with SessionLocal() as session:
+        kind = await session.scalar(select(ChannelPost.kind).where(ChannelPost.id == post_id))
+    if kind == "episode":
+        # Серия дорогая и долгая (видео) — свой путь, и только через одобрение админа
+        await generate_episode(bot, post_id, retry)
+        return
     async with SessionLocal() as session:
         post = await session.get(ChannelPost, post_id)
         if post is None:
@@ -183,13 +267,13 @@ async def generate(bot: Bot, post_id: int, autopublish: bool = False) -> None:
         await send_draft_to_admins(bot, post)
 
 
-def start_generation(post_id: int, autopublish: bool = False) -> None:
+def start_generation(post_id: int, autopublish: bool = False, retry: bool = False) -> None:
     """Запускает AI в фоне — админка и бот не ждут, пока он пишет."""
 
     async def run() -> None:
         bot = Bot(get_settings().bot_token)
         try:
-            await generate(bot, post_id, autopublish)
+            await generate(bot, post_id, autopublish, retry)
         except Exception:
             logger.exception("Channel post %s generation crashed", post_id)
         finally:
@@ -258,6 +342,8 @@ async def publish_instagram(session: AsyncSession, post: ChannelPost) -> str | N
         if post.product is None:
             return None
         media_url, text = instagram.reel_video_url(post.id), parse_reel(post.text)[1]
+    elif post.kind in VIDEO_KINDS:
+        media_url, text = instagram.episode_video_url(post.id), post.text
     elif post.product is not None:
         media_url, text = instagram.product_image_url(post.product), post.text
     else:
@@ -270,7 +356,7 @@ async def publish_instagram(session: AsyncSession, post: ChannelPost) -> str | N
     if post.product is not None and post.product.wb_article:
         caption += f"\n\n🛒 Артикул на Wildberries: {post.product.wb_article}"
     try:
-        if post.kind == "reel":
+        if post.kind in ("reel", *VIDEO_KINDS):
             post.instagram_media_id = await instagram.publish_reel(media_url, caption)
         else:
             post.instagram_media_id = await instagram.publish_photo(media_url, caption)

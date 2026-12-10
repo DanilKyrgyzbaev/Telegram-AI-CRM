@@ -70,6 +70,10 @@ def post_about(post: ChannelPost) -> str:
         return f"📱 сторис · {post.product}"
     if post.kind == "reel":
         return f"🎬 Reels · {post.product}"
+    if post.kind == "episode":
+        return f"🎞 серия · {post.product}"
+    if post.kind == "ad":
+        return f"📣 реклама · {post.product}"
     return about
 
 
@@ -489,7 +493,7 @@ class ChannelPostAdmin(ModelView, model=ChannelPost):
     column_default_sort = (ChannelPost.id, True)
     column_formatters = {
         ChannelPost.status: lambda m, a: STATUS_LABELS.get(m.status, m.status),
-        ChannelPost.kind: lambda m, a: {"story": "📱 сторис", "reel": "🎬 Reels"}.get(m.kind, "📝 пост"),
+        ChannelPost.kind: lambda m, a: {"story": "📱 сторис", "reel": "🎬 Reels", "episode": "🎞 серия", "ad": "📣 реклама"}.get(m.kind, "📝 пост"),
         "about": lambda m, a: post_about(m),
         ChannelPost.text: lambda m, a: m.text if len(m.text) <= 100 else m.text[:100] + "…",
         ChannelPost.scheduled_at: lambda m, a: _local(m, "scheduled_at"),

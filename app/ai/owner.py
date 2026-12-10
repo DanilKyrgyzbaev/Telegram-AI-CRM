@@ -29,14 +29,15 @@ logger = logging.getLogger(__name__)
 # Сколько прошлых реплик (вопрос + ответ) помнит помощник и сколько шагов с инструментами делает за раз
 HISTORY_TURNS = 8
 MAX_STEPS = 8
-FALLBACK = "Не получилось разобраться с просьбой — попробуйте сформулировать иначе или используйте /post, /reel, /plan."
+FALLBACK = "Не получилось разобраться с просьбой — попробуйте сформулировать иначе или используйте /post, /reel, /series, /plan."
 
 SYSTEM_PROMPT = """Ты — помощник владельца магазина одежды{shop} в его Telegram-боте. С тобой пишет сам владелец (админ),
 а не покупатель. Он пишет как угодно, с опечатками и сокращениями — пойми, чего он хочет, и сделай это инструментами.
 
 Что умеешь:
 - готовить черновики: пост в Telegram-канал и Instagram (create_post), сторис для Instagram (create_story),
-  видео Reels (create_reel), черновики на сегодня по контент-плану (prepare_today_plan);
+  видео Reels (create_reel), серию AI-сериала «Своя в городе» (create_episode),
+  черновики на сегодня по контент-плану (prepare_today_plan);
 - переписать черновик с пожеланием (rewrite_post), показать последние посты и черновики (list_posts);
 - найти товары и их номера (find_products), показать статистику CRM (stats);
 - опубликовать готовый черновик (publish_post) — ТОЛЬКО если владелец прямо просит опубликовать/выложить конкретный пост.
@@ -48,6 +49,8 @@ SYSTEM_PROMPT = """Ты — помощник владельца магазина
 - Для create_post товар особенно важен: в Instagram пост выходит с фото этого товара. Если пост про вещь,
   категорию или скидку на неё («скидки на тёплые брюки») — найди товар и передай номер. 0 в create_post — пост
   без товара (праздник, новости магазина): в Instagram он выйдет с фирменной карточкой вместо фото.
+- «Серия», «сериал», «следующая серия», «AI-видео с героями» — это create_episode. Серия платная (около $4)
+  и снимается 3–5 минут: делай её только по прямой просьбе владельца, одну за раз.
 - Черновики готовятся в фоне и приходят владельцу отдельными сообщениями с кнопками — так и скажи, текст за AI не пересказывай.
 - Ничего не выдумывай: цифры и факты бери только из инструментов.
 - Если просьба непонятна или инструментами её не сделать — коротко скажи, что умеешь.
@@ -85,6 +88,9 @@ TOOLS = [
           {"product_id": PRODUCT_ID}),
     _tool("create_reel", "Черновик видео Reels (12 с) из фото товара с плашками от AI — для Instagram и канала.",
           {"product_id": PRODUCT_ID, "wish": {"type": "string", "description": "Пожелание к сценарию или пустая строка"}}),
+    _tool("create_episode", "Следующая серия AI-сериала «Своя в городе» (24 с, видео со звуком, герои в нашей вещи) — "
+          "для Instagram и канала. Платно, около $4.",
+          {"product_id": PRODUCT_ID, "wish": {"type": "string", "description": "Пожелание к сюжету или пустая строка"}}),
     _tool("prepare_today_plan", "Готовит черновики на сегодня по контент-плану (пост, сторис, Reels).", {}),
     _tool("list_posts", "Последние посты, сторис и Reels: номер, тип, статус, о чём, когда.",
           {"limit": {"type": "integer", "description": "Сколько показать, 1–20"}}),
@@ -134,6 +140,15 @@ async def _run_tool(name: str, args: dict[str, Any], session: AsyncSession, bot:
         if not products:
             return "Ничего не нашлось."
         return "\n".join(f"#{p.id} {p.name} [{p.category}] — {p.price:.0f} ₽" for p in products)
+
+    if name == "create_episode":
+        if not get_settings().series_enabled:
+            return "AI-сериал выключен: в .env не указан FAL_KEY."
+        product = await _product(session, args["product_id"])
+        if product is None:
+            return "Товар не найден или у него нет артикула WB."
+        post = await _new_post(session, kind="episode", product_id=product.id, topic=args["wish"])
+        return f"Снимаю серию #{post.id} с «{product.name}»; видео придёт владельцу через 3–5 минут."
 
     if name in ("create_post", "create_story", "create_reel"):
         product = await _product(session, args["product_id"])
