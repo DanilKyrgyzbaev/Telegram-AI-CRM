@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.manager import client
+from app.ai.photo_picker import _thumb
 from app.config import get_settings
 from app.models import ChannelPost
 
@@ -50,10 +51,14 @@ SYSTEM_PROMPT = f"""Ты — сценарист короткого сериал�
 - Аня во всех сценах одета в нашу вещь (outfit). Вещь можно заметить или похвалить в диалоге, но без рекламных
   фраз, цен, названий магазина и маркетплейса.
 - В сцене не больше двух героев. Без насилия, алкоголя, курения, интимных сцен, чужих брендов и реальных людей.
+- Фильтры видеомодели отклоняют физический контакт и «аварии»: никаких столкновений, падений, толчков, пролитых
+  напитков на людей, объятий и поцелуев. Драма — в репликах, взглядах и ситуациях, а не в действиях.
 - place, action, sound и outfit пиши по-английски: коротко и конкретно, что видно и слышно в кадре.
 - sound — только звуки сцены (шаги, город, лифт), без музыки: музыка заглушает реплики.
 - title — название серии в 1–4 слова, без номера.
 - outfit — как Аня носит нашу вещь и с чем (простые базовые вещи: белая футболка, белые кеды и т. п.).
+  Нашу вещь называй только «the garment from the product photos»: НЕ пиши её цвет, ткань и фасон — их возьмут с фото,
+  и любое твоё слово о цвете исказит товар. Остальные вещи образа — нейтральные (белое, серое, джинсы).
 - caption — подпись к Reels по-русски: 1–3 коротких предложения с интригой, 1–2 эмодзи, 3–5 хэштегов в конце.
 - summary — что случилось в серии, 1–2 предложения по-русски: по нему ты продолжишь сюжет в следующий раз."""
 
@@ -161,6 +166,44 @@ async def write_episode(session: AsyncSession, post: ChannelPost) -> dict[str, A
             scene["characters"].append(scene["speaker"])
     script["scenes"], script["number"] = scenes, number
     return script
+
+
+CHECK_PROMPT = """Фото 1 — наш товар из карточки маркетплейса. Фото 2 — кадр рекламного видео, где героиня должна быть
+в этой же вещи. Совпадает ли вещь на кадре с товаром: тот же тип вещи, тот же цвет, похожий крой и детали
+(молния, капюшон, карманы, ширина штанин)? Мелкие отличия складок и освещения — не важны; другой цвет,
+другой тип вещи или вещи нет в кадре — не совпадает.
+Ответь JSON: {"match": true/false, "reason": "коротко по-русски, что не так (или пусто)"}."""
+CHECK_SCHEMA = {
+    "type": "object",
+    "properties": {"match": {"type": "boolean"}, "reason": {"type": "string"}},
+    "required": ["match", "reason"],
+    "additionalProperties": False,
+}
+
+
+async def check_frame(product_photo: bytes, frame: bytes) -> tuple[bool, str]:
+    """Claude сверяет вещь на кадре с фото товара. Если проверить не удалось — пропускаем кадр (True)."""
+    content = [
+        {"type": "text", "text": "Фото 1:"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": _thumb(product_photo)}},
+        {"type": "text", "text": "Фото 2:"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": _thumb(frame)}},
+        {"type": "text", "text": CHECK_PROMPT},
+    ]
+    try:
+        response = await client.beta.messages.create(
+            model=get_settings().ai_model,
+            max_tokens=1024,
+            output_config={"effort": "low", "format": {"type": "json_schema", "schema": CHECK_SCHEMA}},
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            messages=[{"role": "user", "content": content}],
+        )
+        data = json.loads("".join(b.text for b in response.content if b.type == "text"))
+        return bool(data["match"]), str(data["reason"])
+    except (anthropic.APIError, json.JSONDecodeError, KeyError, TypeError):
+        logger.exception("Frame check failed")
+        return True, ""
 
 
 def episode_caption(script: dict[str, Any]) -> str:

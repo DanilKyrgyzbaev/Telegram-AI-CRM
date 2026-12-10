@@ -8,6 +8,7 @@ from app.models import ChannelPost, Product
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import describe, publish_and_report, start_generation
 from app.services.content_plan import create_daily_drafts, products_by_freshness
+from app.services.series_video import delete_episode_files
 
 router = Router()
 # Все хендлеры этого роутера — только для админов
@@ -127,13 +128,32 @@ async def post_rewrite(callback: CallbackQuery, session: AsyncSession) -> None:
     await session.commit()
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer("Пишу новый вариант…")
+    if post.kind == "episode":
+        await callback.message.answer(f"🎞 Переснимаю серию #{post.id}: новый сценарий и видео — 3–5 минут, около $4.")
     start_generation(post.id)
+
+
+@router.callback_query(F.data.startswith("post:retry:"))
+async def post_retry(callback: CallbackQuery, session: AsyncSession) -> None:
+    # Серия не досняла сцены: снимаем только недостающие по тому же сценарию
+    post = await session.get(ChannelPost, int(callback.data.rsplit(":", 1)[1]))
+    if post is None or post.kind != "episode" or post.status not in ("draft", "failed"):
+        await callback.answer("Эту серию уже нельзя доснять.", show_alert=True)
+        return
+    post.status = "generating"
+    await session.commit()
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.answer("Доснимаю…")
+    await callback.message.answer(f"🎞 Доснимаю серию #{post.id} — пришлю видео через 2–4 минуты.")
+    start_generation(post.id, retry=True)
 
 
 @router.callback_query(F.data.startswith("post:delete:"))
 async def post_delete(callback: CallbackQuery, session: AsyncSession) -> None:
     post = await session.get(ChannelPost, int(callback.data.rsplit(":", 1)[1]))
     if post is not None and post.status in ("draft", "failed"):
+        if post.kind == "episode":
+            delete_episode_files(post)
         await session.delete(post)
         await session.commit()
         await callback.message.edit_text("🗑 Черновик удалён.")

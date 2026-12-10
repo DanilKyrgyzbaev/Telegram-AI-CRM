@@ -22,7 +22,10 @@ HTTP_TIMEOUT = aiohttp.ClientTimeout(total=120)
 
 
 class FalError(Exception):
-    pass
+    def __init__(self, message: str, moderated: bool = False) -> None:
+        super().__init__(message)
+        # Запрос отклонил фильтр контента модели — повтор с тем же текстом не поможет
+        self.moderated = moderated
 
 
 def data_uri(jpeg: bytes) -> str:
@@ -50,7 +53,8 @@ async def run(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
         async with http.get(job["response_url"]) as response:
             result = await response.json(content_type=None)
             if response.status >= 400:
-                raise FalError(f"{endpoint}: {response.status} {str(result)[:300]}")
+                moderated = "content_policy_violation" in str(result)
+                raise FalError(f"{endpoint}: {response.status} {str(result)[:300]}", moderated)
     logger.info("fal %s done in %.0f s", endpoint, time.monotonic() - started)
     return result
 
