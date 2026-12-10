@@ -128,7 +128,7 @@ async def reel_file(post_id: int, session: AsyncSession = Depends(get_session)) 
 async def episode_file(post_id: int, session: AsyncSession = Depends(get_session)) -> FileResponse:
     """Видео серии AI-сериала: Instagram скачивает его при публикации. Здесь не снимается — только готовое."""
     post = await session.get(ChannelPost, post_id)
-    path = episode_path(post) if post and post.kind == "episode" else None
+    path = episode_path(post) if post and post.kind in ("episode", "ad") else None
     if path is None or not path.exists():
         raise HTTPException(status_code=404)
     # Серию могут переснять под тем же адресом — долго не кэшируем

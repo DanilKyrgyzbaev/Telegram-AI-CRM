@@ -37,7 +37,9 @@ STATUS_LABELS = {
     "failed": "ошибка",
 }
 
-KIND_LABELS = {"post": "пост", "story": "сторис", "reel": "Reels", "episode": "серия"}
+KIND_LABELS = {"post": "пост", "story": "сторис", "reel": "Reels", "episode": "серия", "ad": "рекламный ролик"}
+# Готовое AI-видео в папке серий: серия сериала или разовый рекламный ролик (его не переснимают кнопкой)
+VIDEO_KINDS = ("episode", "ad")
 
 # Ссылки на фоновые задачи, чтобы сборщик мусора не остановил их раньше времени
 _tasks: set[asyncio.Task] = set()
@@ -72,14 +74,14 @@ def admin_keyboard(post: ChannelPost) -> InlineKeyboardMarkup:
             text=f"🕙 Запланировать на {format_local(post.planned_at, '%d.%m в %H:%M')}",
             callback_data=f"post:schedule:{post.id}",
         )])
-    # Серию снимают заново вместе с видео — это платно
-    rewrite = "🔄 Переснять (~$4)" if post.kind == "episode" else "🔄 Переписать"
+    # Серию снимают заново вместе с видео — это платно; рекламный ролик снят по разовому сценарию — только удалить
+    second = [InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}")]
+    if post.kind != "ad":
+        rewrite = "🔄 Переснять (~$4)" if post.kind == "episode" else "🔄 Переписать"
+        second.insert(0, InlineKeyboardButton(text=rewrite, callback_data=f"post:rewrite:{post.id}"))
     rows += [
         [InlineKeyboardButton(text="📢 Опубликовать сейчас", callback_data=f"post:publish:{post.id}")],
-        [
-            InlineKeyboardButton(text=rewrite, callback_data=f"post:rewrite:{post.id}"),
-            InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}"),
-        ],
+        second,
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -119,7 +121,7 @@ async def _send_post(bot: Bot, chat_id: int | str, post: ChannelPost) -> TgMessa
     """Пост про товар — фото товара с WB и текст подписью; иначе (или если фото не нашлось) — просто текст."""
     if post.kind == "reel":
         return await _send_reel(bot, chat_id, post)
-    if post.kind == "episode":
+    if post.kind in VIDEO_KINDS:
         return await _send_episode(bot, chat_id, post)
     if post.kind == "story":
         # Сторис уходит только в Instagram; админу показываем ту же картинку
@@ -153,6 +155,8 @@ async def send_draft_to_admins(bot: Bot, post: ChannelPost) -> None:
     """Черновик в личку админам: так он будет выглядеть в канале, плюс кнопки «Опубликовать» и т. д."""
     if post.kind == "story":
         title = f"📝 Черновик сторис #{post.id} для Instagram"
+    elif post.kind == "ad":
+        title = f"📣 Рекламный ролик #{post.id} для канала и Instagram. Посмотрите видео и решите"
     elif post.kind == "episode":
         script = parse_script(post)
         title = (f"🎞 Серия {script.get('number', '?')} «{html.escape(script.get('title', ''))}» (#{post.id}) "
@@ -338,7 +342,7 @@ async def publish_instagram(session: AsyncSession, post: ChannelPost) -> str | N
         if post.product is None:
             return None
         media_url, text = instagram.reel_video_url(post.id), parse_reel(post.text)[1]
-    elif post.kind == "episode":
+    elif post.kind in VIDEO_KINDS:
         media_url, text = instagram.episode_video_url(post.id), post.text
     elif post.product is not None:
         media_url, text = instagram.product_image_url(post.product), post.text
@@ -352,7 +356,7 @@ async def publish_instagram(session: AsyncSession, post: ChannelPost) -> str | N
     if post.product is not None and post.product.wb_article:
         caption += f"\n\n🛒 Артикул на Wildberries: {post.product.wb_article}"
     try:
-        if post.kind in ("reel", "episode"):
+        if post.kind in ("reel", *VIDEO_KINDS):
             post.instagram_media_id = await instagram.publish_reel(media_url, caption)
         else:
             post.instagram_media_id = await instagram.publish_photo(media_url, caption)

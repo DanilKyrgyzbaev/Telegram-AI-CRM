@@ -121,7 +121,7 @@ async def post_publish(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("post:rewrite:"))
 async def post_rewrite(callback: CallbackQuery, session: AsyncSession) -> None:
     post = await session.get(ChannelPost, int(callback.data.rsplit(":", 1)[1]))
-    if post is None or post.status not in ("draft", "failed"):
+    if post is None or post.status not in ("draft", "failed") or post.kind == "ad":
         await callback.answer("Этот пост уже нельзя переписать.", show_alert=True)
         return
     post.status = "generating"
@@ -152,7 +152,7 @@ async def post_retry(callback: CallbackQuery, session: AsyncSession) -> None:
 async def post_delete(callback: CallbackQuery, session: AsyncSession) -> None:
     post = await session.get(ChannelPost, int(callback.data.rsplit(":", 1)[1]))
     if post is not None and post.status in ("draft", "failed"):
-        if post.kind == "episode":
+        if post.kind in ("episode", "ad"):
             delete_episode_files(post)
         await session.delete(post)
         await session.commit()
