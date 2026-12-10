@@ -58,6 +58,37 @@ async def reel_command(message: Message, command: CommandObject, session: AsyncS
     start_generation(post.id)
 
 
+@router.message(Command("series"))
+async def series_command(message: Message, command: CommandObject, session: AsyncSession) -> None:
+    # /series — следующая серия AI-сериала с товаром, о котором дольше всего не писали; /series 12 — с товаром #12;
+    # /series <пожелание> — с пожеланием к сюжету. Видео платное (~$4), публикуется только после одобрения
+    if not get_settings().series_enabled:
+        await message.answer("AI-сериал выключен: в .env не указан FAL_KEY.")
+        return
+    args = (command.args or "").strip()
+    product, topic = None, ""
+    if args.isdigit():
+        product = await session.get(Product, int(args))
+        if product is None or not product.wb_article:
+            await message.answer(f"Товара #{args} с артикулом WB нет — посмотрите номера в админке, раздел «Товары».")
+            return
+    else:
+        topic = args
+        products = await products_by_freshness(session)
+        product = products[0] if products else None
+    if product is None:
+        await message.answer("Нет активных товаров с артикулом WB — не во что одеть героев.")
+        return
+    post = ChannelPost(kind="episode", topic=topic, product_id=product.id, status="generating")
+    session.add(post)
+    await session.commit()
+    await message.answer(
+        f"🎞 Снимаю серию #{post.id} с «{product.name}»: сценарий, кадры и видео со звуком — 3–5 минут, около $4.\n"
+        "Пришлю сюда видео — опубликуете кнопкой."
+    )
+    start_generation(post.id)
+
+
 @router.message(Command("plan"))
 async def plan_command(message: Message) -> None:
     # /plan — сразу подготовить пост и сторис на сегодня по контент-плану (не дожидаясь утра)

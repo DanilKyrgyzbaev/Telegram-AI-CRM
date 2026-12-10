@@ -167,7 +167,8 @@ class ChannelPost(Base):
     __tablename__ = "channel_posts"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    # post — пост в канал и Instagram; story — сторис только в Instagram (картинка 9:16 с текстом)
+    # post — пост в канал и Instagram; story — сторис только в Instagram (картинка 9:16 с текстом);
+    # reel — видео из фото товара; episode — серия AI-сериала с нашим товаром (канал и Reels)
     kind: Mapped[str] = mapped_column(String(16), default="post", server_default="post")
     # Рубрика ежедневного контент-плана (RUBRICS в app/ai/posts.py); пусто — пост создан вручную
     rubric: Mapped[str | None] = mapped_column(String(32))
@@ -178,6 +179,8 @@ class ChannelPost(Base):
     product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id", ondelete="SET NULL"))
     discount_id: Mapped[int | None] = mapped_column(ForeignKey("discounts.id", ondelete="SET NULL"))
     text: Mapped[str] = mapped_column(Text, default="", server_default="")  # HTML-разметка Telegram
+    # Серия AI-сериала (kind="episode"): сценарий в JSON — номер, сцены, реплики (app/ai/series.py)
+    script: Mapped[str] = mapped_column(Text, default="", server_default="")
     # generating → draft → scheduled → publishing → published | failed
     status: Mapped[str] = mapped_column(String(16), default="draft", index=True)
     # Время публикации в UTC; заполняется, когда пост поставлен в очередь

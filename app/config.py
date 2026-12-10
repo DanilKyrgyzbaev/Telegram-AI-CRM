@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     whatsapp_verify_token: str = ""
     # Номер для покупателей в международном формате (+996…) — ссылка wa.me на сайте и в ответах AI
     whatsapp_number: str = ""
+    # fal.ai — генерация видео для AI-сериала (кадры и ролики со звуком). Пусто — сериал выключен
+    fal_key: str = ""
     database_url: str = "postgresql+asyncpg://crm:crm@localhost:5432/crm"
     ai_model: str = "claude-opus-5-5"
     admin_api_key: str = ""
@@ -113,6 +115,10 @@ class Settings(BaseSettings):
     @property
     def whatsapp_enabled(self) -> bool:
         return bool(self.whatsapp_phone_number_id and self.whatsapp_access_token)
+
+    @property
+    def series_enabled(self) -> bool:
+        return bool(self.fal_key)
 
     @property
     def instagram_enabled(self) -> bool:

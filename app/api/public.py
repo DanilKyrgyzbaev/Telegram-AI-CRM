@@ -12,6 +12,7 @@ from app.db import get_session
 from app.models import ChannelPost, Product
 from app.services.post_card import post_card
 from app.services.reel_video import ReelError, reel_video
+from app.services.series_video import episode_path
 from app.services.story_image import story_image
 from app.services.wb_images import product_photo
 
@@ -121,3 +122,14 @@ async def reel_file(post_id: int, session: AsyncSession = Depends(get_session)) 
     except ReelError:
         raise HTTPException(status_code=404)
     return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@router.get("/media/episodes/{post_id}.mp4")
+async def episode_file(post_id: int, session: AsyncSession = Depends(get_session)) -> FileResponse:
+    """Видео серии AI-сериала: Instagram скачивает его при публикации. Здесь не снимается — только готовое."""
+    post = await session.get(ChannelPost, post_id)
+    path = episode_path(post) if post and post.kind == "episode" else None
+    if path is None or not path.exists():
+        raise HTTPException(status_code=404)
+    # Серию могут переснять под тем же адресом — долго не кэшируем
+    return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "public, max-age=300"})
