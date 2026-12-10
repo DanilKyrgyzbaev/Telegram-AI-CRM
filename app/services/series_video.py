@@ -165,25 +165,29 @@ async def _clip(folder: Path, i: int, scene: dict[str, Any], frame: bytes) -> by
     return clip
 
 
-def _ffmpeg_args(folder: Path, clips: int, output: Path) -> list[str]:
-    args = ["ffmpeg", "-y", "-loglevel", "error"]
+ENCODE = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p", "-r", str(FPS),
+          "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-threads", "1"]
+SCALE = f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT},setsar=1,fps={FPS}"
+
+
+def _ffmpeg_steps(folder: Path, clips: int, output: Path) -> list[list[str]]:
+    """Команды ffmpeg по шагам: каждая сцена и карточка кодируются отдельно (на сервере 1 ГБ памяти —
+    одновременная обработка всех роликов в 1080×1920 съедает её целиком), затем склейка без перекодирования."""
+    base = ["ffmpeg", "-y", "-loglevel", "error"]
+    steps = []
     for i in range(clips):
-        args += ["-i", str(folder / f"clip{i}.mp4")]
-    args += ["-loop", "1", "-t", str(END_SECONDS), "-i", str(folder / "end.jpg")]
-    # Беззвучная дорожка под финальную карточку
-    args += ["-f", "lavfi", "-t", str(END_SECONDS), "-i", "anullsrc=r=48000:cl=stereo"]
-    scale = f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT},setsar=1,fps={FPS}"
-    filters = [f"[{i}:v]{scale},format=yuv420p[v{i}]" for i in range(clips)]
-    filters += [f"[{i}:a]aresample=48000,aformat=channel_layouts=stereo[a{i}]" for i in range(clips)]
-    filters.append(f"[{clips}:v]{scale},fade=t=in:st=0:d=0.4,format=yuv420p[v{clips}]")
-    filters.append(f"[{clips + 1}:a]aformat=channel_layouts=stereo[a{clips}]")
-    joined = "".join(f"[v{i}][a{i}]" for i in range(clips + 1))
-    filters.append(f"{joined}concat=n={clips + 1}:v=1:a=1[v][a]")
-    return args + [
-        "-filter_complex", ";".join(filters), "-map", "[v]", "-map", "[a]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-f", "mp4", str(output),
-    ]
+        steps.append(base + ["-i", str(folder / f"clip{i}.mp4"), "-vf", f"{SCALE},format=yuv420p",
+                             *ENCODE, str(folder / f"seg{i}.mp4")])
+    steps.append(base + [
+        "-loop", "1", "-t", str(END_SECONDS), "-i", str(folder / "end.jpg"),
+        # Беззвучная дорожка под финальную карточку
+        "-f", "lavfi", "-t", str(END_SECONDS), "-i", "anullsrc=r=48000:cl=stereo",
+        "-vf", f"{SCALE},fade=t=in:st=0:d=0.4,format=yuv420p", "-shortest", *ENCODE, str(folder / f"seg{clips}.mp4"),
+    ])
+    (folder / "segments.txt").write_text("".join(f"file 'seg{i}.mp4'\n" for i in range(clips + 1)))
+    steps.append(base + ["-f", "concat", "-safe", "0", "-i", str(folder / "segments.txt"), "-c", "copy",
+                         "-movflags", "+faststart", "-f", "mp4", str(output)])
+    return steps
 
 
 def _friendly(error: fal.FalError) -> str:
@@ -226,15 +230,15 @@ async def render_episode(post: ChannelPost, script: dict[str, Any]) -> Path:
     async with _render_lock:
         _end_card(photos[0], product.name, product.price, product.wb_article).save(folder / "end.jpg", quality=92)
         partial = output.with_name(f"{output.name}.{os.getpid()}.part")
-        process = await asyncio.create_subprocess_exec(
-            *_ffmpeg_args(folder, len(scenes), partial),
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await process.communicate()
-        if process.returncode != 0:
-            partial.unlink(missing_ok=True)
-            logger.error("ffmpeg failed for episode %s: %s", post.id, stderr.decode(errors="replace")[-2000:])
-            raise EpisodeError("ffmpeg не смог склеить серию")
+        for step in _ffmpeg_steps(folder, len(scenes), partial):
+            process = await asyncio.create_subprocess_exec(
+                *step, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await process.communicate()
+            if process.returncode != 0:
+                partial.unlink(missing_ok=True)
+                logger.error("ffmpeg failed for episode %s: %s", post.id, stderr.decode(errors="replace")[-2000:])
+                raise EpisodeError("ffmpeg не смог склеить серию")
         # Переименование атомарно: Instagram и бот не увидят недописанный файл
         partial.rename(output)
     shutil.rmtree(folder, ignore_errors=True)
