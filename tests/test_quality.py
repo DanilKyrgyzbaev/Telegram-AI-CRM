@@ -11,7 +11,7 @@ from PIL import Image
 from app.ai.qc import Verdict
 from app.models import ChannelPost
 from app.services import quality, series_video, studio
-from app.services.series_video import CastMember, EpisodeError
+from app.services.series_video import CastMember
 
 
 def _scene(n, duration=8, line="Реплика"):
@@ -105,14 +105,14 @@ def _shoot(script):
     return asyncio.run(series_video.draw_keyframes(post, script, cast))
 
 
-def test_cinematic_face_mismatch_is_blocking_after_three_attempts(fake_studio, monkeypatch):
+def test_cinematic_face_mismatch_goes_to_owner_with_warning_after_three_attempts(fake_studio, monkeypatch):
     async def bad_face(*a, **k):
         return Verdict(False, [{"type": "face", "text": "не похожа на портрет"}], "keep her bob")
     monkeypatch.setattr(series_video.qc, "check_keyframe", bad_face)
     script = {"quality": "cinematic", "wearer": "anya", "outfit": "o", "scenes": [_scene(1, 4), _scene(2, 4), _scene(3, 4)]}
-    with pytest.raises(EpisodeError, match="брак после 3 попыток"):
-        _shoot(script)
+    _shoot(script)  # раскадровка не падает — кадр с пометкой решает владелец
     assert fake_studio["frames"] >= 3
+    assert all(r["notes"][0].startswith("⚠️ кадр: лицо") for r in script["qc"].values())
 
 
 def test_standard_face_mismatch_is_only_a_note(fake_studio, monkeypatch):

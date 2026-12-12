@@ -339,6 +339,9 @@ async def send_storyboard_to_admins(bot: Bot, session: AsyncSession, post: Chann
                    f"{scene.get('duration', 8)} с · {keyframes.LABELS[state['status']]}")
         if scene.get("line"):
             caption += f"\n{names.get(scene.get('speaker', ''), scene.get('speaker', ''))}: «{scene['line']}»"
+        # Замечание QC, которое не исправилось перерисовками, — владелец решает сам
+        if notes := ((script.get("qc") or {}).get(str(state["n"])) or {}).get("notes"):
+            caption += "\nQC: " + "; ".join(notes)
         media.append(InputMediaPhoto(media=BufferedInputFile(frame_path(post, state["key"]).read_bytes(),
                                                              f"scene-{state['n']}.jpg"), caption=caption[:1000]))
     video = sum(int(s.get("duration", 8)) for s in script.get("scenes") or []) * studio.VIDEO_PRICE_SEC
