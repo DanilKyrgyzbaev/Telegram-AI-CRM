@@ -6,13 +6,14 @@ from collections import OrderedDict
 from fastapi import APIRouter, Depends, HTTPException, Path, Response
 from fastapi.responses import FileResponse
 from PIL import Image
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
-from app.models import ChannelPost, Product
+from app.models import ChannelPost, Product, StudioActor, StudioTrack
 from app.services.post_card import post_card
 from app.services.reel_video import ReelError, reel_video
-from app.services.series_video import episode_path
+from app.services.series_video import episode_path, frame_path
 from app.services.music import music_file
 from app.services.studio import portrait_path
 from app.services.story_image import story_image
@@ -138,18 +139,38 @@ async def episode_file(post_id: int, session: AsyncSession = Depends(get_session
 
 
 @router.get("/media/cast/{slug}.jpg")
-async def cast_portrait(slug: str = Path(pattern=r"^[a-z0-9_]{1,32}$")) -> FileResponse:
-    """Портрет актёра AI-студии (вкладка AI Studio в админке). Адрес меняется вместе с портретом (?v=)."""
-    path = portrait_path(slug)
+async def cast_portrait(slug: str = Path(pattern=r"^[a-z0-9_]{1,32}$"),
+                        session: AsyncSession = Depends(get_session)) -> FileResponse:
+    """Портрет актёра AI-студии (вкладка AI Studio в админке). Адрес меняется вместе с портретом (?v=).
+    Путь к файлу строится только из slug актёра из базы, не из адреса запроса."""
+    actor = await session.scalar(select(StudioActor).where(StudioActor.slug == slug))
+    path = portrait_path(actor.slug) if actor else None
     if path is None:
         raise HTTPException(status_code=404)
     return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @router.get("/media/music/{track_id}.mp3")
-async def music_track(track_id: int) -> FileResponse:
-    """Трек музыкальной библиотеки AI-студии — для прослушивания во вкладке AI Studio."""
-    path = music_file(track_id)
+async def music_track(track_id: int, session: AsyncSession = Depends(get_session)) -> FileResponse:
+    """Трек музыкальной библиотеки AI-студии — для прослушивания во вкладке AI Studio.
+    Путь к файлу строится только из номера трека из базы, не из адреса запроса."""
+    track = await session.get(StudioTrack, track_id)
+    path = music_file(track.id) if track else None
     if path is None:
         raise HTTPException(status_code=404)
     return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@router.get("/media/episodes/{post_id}/frames/{key}.jpg")
+async def episode_frame(post_id: int, key: str = Path(pattern=r"^[0-9a-f]{12}$"),
+                        session: AsyncSession = Depends(get_session)) -> FileResponse:
+    """Ключевой кадр раскадровки серии — для одобрения во вкладке AI Studio."""
+    post = await session.get(ChannelPost, post_id)
+    if post is None or post.kind != "episode":
+        raise HTTPException(status_code=404)
+    # Файл берём из списка кадров в папке серии, а не собираем путь из адреса запроса
+    wanted = f"frame-{key}.jpg"
+    path = next((p for p in frame_path(post, "0" * 12).parent.glob("frame-*.jpg") if p.name == wanted), None)
+    if path is None:
+        raise HTTPException(status_code=404)
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})

@@ -161,8 +161,12 @@ async def catalog(
     request: Request, category: str | None = None, session: AsyncSession = Depends(get_session)
 ) -> Response:
     if category:
-        # Старые ссылки вида /?category=Брюки — навсегда переадресуем на /catalog/bryuki
-        return RedirectResponse(f"/catalog/{slugify(category)}", status_code=301)
+        # Старые ссылки вида /?category=Брюки — навсегда переадресуем на /catalog/bryuki. Адрес берём только
+        # из категорий в базе (не из запроса): неизвестная категория ведёт на главную
+        wanted = slugify(category)
+        known = {slugify(c) for c in await session.scalars(select(Product.category).distinct()) if c}
+        target = next((f"/catalog/{slug}" for slug in known if slug == wanted), "/")
+        return RedirectResponse(target, status_code=301)
     products = list(await session.scalars(_active()))
     categories = sorted({p.category for p in products if p.category})
     showcase = _showcase_order(products)

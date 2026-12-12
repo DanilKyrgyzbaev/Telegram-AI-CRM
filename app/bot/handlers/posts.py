@@ -1,3 +1,5 @@
+import json
+
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -7,11 +9,12 @@ from app.config import get_settings
 from app.models import ChannelPost, Product
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import (
-    describe, publish_and_report, restart_episode_script, start_generation, start_shooting,
+    describe, publish_and_report, restart_episode_script, start_generation, start_shooting, step_cost, step_message,
+    storyboard,
 )
 from app.services.content_plan import create_daily_drafts, products_by_freshness
-from app.services import music, studio
-from app.services.series_video import delete_episode_files
+from app.services import keyframes, music, studio
+from app.services.series_video import delete_episode_files, frame_path
 
 router = Router()
 # Все хендлеры этого роутера — только для админов
@@ -163,14 +166,14 @@ async def post_shoot_ask(callback: CallbackQuery, session: AsyncSession) -> None
         await callback.answer("Эту серию сейчас нельзя снимать.", show_alert=True)
         return
     issues = await studio.remarks(session, post)
-    cost = await studio.shoot_cost(session, post)
+    cost = await step_cost(session, post, "frames")
     await callback.answer()
     listed = "\n".join(f"• {i}" for i in issues)[:3000]
     await callback.message.answer(
         f"⚠️ Продюсер против съёмки серии #{post.id}:\n{listed}"
         "\n\nКадры с этим, скорее всего, выйдут с браком, и QC будет перерисовывать их за деньги. Точно снимать?",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=f"✅ Да, снимать (~${cost:.2f})", callback_data=f"post:shoot:{post.id}")],
+            [InlineKeyboardButton(text=f"✅ Да, рисовать раскадровку (~${cost:.2f})", callback_data=f"post:shoot:{post.id}")],
             [InlineKeyboardButton(text="🔧 Сначала исправить замечания", callback_data=f"post:fix:{post.id}")],
         ]),
     )
@@ -178,33 +181,73 @@ async def post_shoot_ask(callback: CallbackQuery, session: AsyncSession) -> None
 
 @router.callback_query(F.data.startswith("post:shoot:"))
 async def post_shoot(callback: CallbackQuery, session: AsyncSession) -> None:
-    # Админ одобрил сценарий — платная съёмка. Двойное нажатие не запустит её дважды
-    post = await start_shooting(session, int(callback.data.rsplit(":", 1)[1]))
+    # Админ одобрил сценарий: сначала раскадровка (кадры), оживление — после её одобрения. Двойное нажатие
+    # не запустит работу дважды
+    post, kind = await start_shooting(session, int(callback.data.rsplit(":", 1)[1]))
     if post is None:
         await callback.answer("Эту серию уже снимают или сценарий изменился.", show_alert=True)
         return
-    cost = await studio.shoot_cost(session, post)
     await callback.message.edit_reply_markup(reply_markup=None)
-    await callback.answer("Снимаю…")
-    await callback.message.answer(f"🎬 Снимаю серию #{post.id} (~${cost:.2f}) — пришлю видео через 3–8 минут.")
+    await callback.answer("Запускаю…")
+    await callback.message.answer(step_message(post, kind, await step_cost(session, post, kind)))
 
 
 @router.callback_query(F.data.startswith("post:retry:"))
 async def post_retry(callback: CallbackQuery, session: AsyncSession) -> None:
-    # Серия не досняла сцены: снимаем только недостающие по тому же сценарию
-    post = await start_shooting(session, int(callback.data.rsplit(":", 1)[1]))
+    # Серия не досняла сцены: доделываем только недостающее по тому же сценарию (кадры или ролики)
+    post, kind = await start_shooting(session, int(callback.data.rsplit(":", 1)[1]))
     if post is None:
         await callback.answer("Эту серию уже нельзя доснять.", show_alert=True)
         return
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer("Доснимаю…")
-    await callback.message.answer(f"🎞 Доснимаю серию #{post.id} — пришлю видео через 2–4 минуты.")
+    await callback.message.answer(step_message(post, kind, await step_cost(session, post, kind)))
+
+
+@router.callback_query(F.data.startswith("post:kfok:"))
+async def keyframes_approve(callback: CallbackQuery, session: AsyncSession) -> None:
+    # Владелец одобрил раскадровку целиком — оживляем (платно)
+    post = await session.get(ChannelPost, int(callback.data.rsplit(":", 1)[1]))
+    if post is None or post.status != "storyboard":
+        await callback.answer("Эту раскадровку уже нельзя одобрить.", show_alert=True)
+        return
+    script, keys, drawn, _ = await storyboard(session, post)
+    keyframes.approve(script, keys, drawn)
+    post.script = json.dumps(script, ensure_ascii=False)
+    await session.commit()
+    post, kind = await start_shooting(session, post.id)
+    if post is None or kind != "shoot":
+        await callback.answer("Не все кадры нарисованы — дорисовываю.", show_alert=True)
+        return
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.answer("Оживляю…")
+    await callback.message.answer(step_message(post, kind, await step_cost(session, post, kind)))
+
+
+@router.callback_query(F.data.startswith("post:kfredo:"))
+async def keyframes_redraw(callback: CallbackQuery, session: AsyncSession) -> None:
+    # Перерисовать один кадр раскадровки (без пожелания; с пожеланием — написать AI-помощнику)
+    _, _, post_id, scene = callback.data.split(":")
+    post = await session.get(ChannelPost, int(post_id))
+    if post is None or post.status not in ("storyboard", "failed"):
+        await callback.answer("Эту раскадровку сейчас нельзя менять.", show_alert=True)
+        return
+    script, keys, _, _ = await storyboard(session, post)
+    frame_path(post, keyframes.reject(script, keys, int(scene))).unlink(missing_ok=True)
+    post.script = json.dumps(script, ensure_ascii=False)
+    await session.commit()
+    post, kind = await start_shooting(session, post.id)
+    if post is None:
+        await callback.answer("Серия уже в работе.", show_alert=True)
+        return
+    await callback.answer(f"Перерисовываю кадр {scene}…")
+    await callback.message.answer(f"🔁 Перерисовываю кадр {scene} серии #{post.id} — одобренные кадры не трогаю.")
 
 
 @router.callback_query(F.data.startswith("post:delete:"))
 async def post_delete(callback: CallbackQuery, session: AsyncSession) -> None:
     post = await session.get(ChannelPost, int(callback.data.rsplit(":", 1)[1]))
-    if post is not None and post.status in ("draft", "failed", "script_ready"):
+    if post is not None and post.status in ("draft", "failed", "script_ready", "storyboard"):
         if post.kind in ("episode", "ad"):
             delete_episode_files(post)
         await session.delete(post)
