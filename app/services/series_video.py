@@ -737,7 +737,8 @@ async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[s
     _raise_first_error(post, clips)
 
     await on_stage("assembly")
-    await _assemble(post, script, folder, clip_paths, episode_path(post), photos[0])
+    output = episode_path(post)
+    await _assemble(post, script, folder, clip_paths, output, photos[0])
     # В папке остаются только кадры и ролики этого сценария — для правок до публикации
     keep = set(frame_paths) | set(clip_paths)
     for file in folder.iterdir():

@@ -154,3 +154,33 @@ def test_render_variant_from_shot_clips(tmp_path, monkeypatch):
                            capture_output=True).stdout
     assert first[1] > 100 and first[0] < 100  # вариант B начинается со сцены 2 (зелёной)
     assert not (series_video.parts_dir(post) / "ab-B").exists()  # временная папка убрана
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="нет ffmpeg")
+def test_render_episode_returns_the_assembled_video(tmp_path, monkeypatch):
+    """Склейка серии целиком из уже снятых сцен (без генераторов): возвращает путь готового видео."""
+    monkeypatch.setattr(series_video.get_settings(), "media_dir", str(tmp_path))
+    post = ChannelPost(id=13, kind="episode", status="shooting", text="t")
+    post.product = NS(name="Костюм", price=3313, wb_article=1)
+    script = {"scenes": [_scene(1, "Раз"), _scene(2, "Два")], "wearer": "anya", "outfit": "o"}
+    photo = io.BytesIO()
+    Image.new("RGB", (600, 800), "white").save(photo, "JPEG")
+
+    async def photos(post, script):
+        return [photo.getvalue()]
+
+    async def ready_clip(shoot, path, n, scene, frame):
+        return path.read_bytes()
+    monkeypatch.setattr(series_video, "_product_photos", photos)
+    monkeypatch.setattr(series_video, "_clip", ready_clip)
+    cast = {}
+    keys = series_video.frame_keys(script, cast)
+    series_video.parts_dir(post).mkdir(parents=True)
+    for key in keys:
+        series_video.frame_path(post, key).write_bytes(photo.getvalue())
+    for clip in series_video.clip_paths(post, script, cast):
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "color=c=gray:size=360x640:rate=24:duration=2", "-f", "lavfi", "-i", "sine=f=330:duration=2",
+                        "-shortest", "-c:v", "libx264", "-c:a", "aac", str(clip)], check=True)
+    output = asyncio.run(series_video.render_episode(post, script, cast))
+    assert output == series_video.episode_path(post) and output.exists()
