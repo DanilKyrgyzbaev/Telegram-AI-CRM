@@ -12,6 +12,7 @@
 """
 
 import copy
+import re
 import json
 import logging
 from dataclasses import dataclass, field
@@ -173,6 +174,33 @@ ART_PROMPT = f"""Ты — арт-директор реалистичного с�
 - avoid — 4–8 коротких пунктов по-английски: чего генераторы не должны делать в этой серии — из Don't стиля
   и риски именно этой серии (например, «coat covering the trousers», «readable text on signs»).
 Внешность героев не придумывай — она в описаниях актёров; ты отвечаешь за одежду, цвет, свет и запреты."""
+BRAND_PROMPT = f"""Ты — бренд-менеджер магазина одежды Moodelle. В сериале «{SERIES_TITLE}» вплети бренд в сюжет так,
+как делают продакт-плейсмент в кино: естественно, по ходу действия, без рекламы в репликах.
+Что можно показать (только предметы с логотипом Moodelle):
+- бумажные пакеты Moodelle (cream paper shopping bag with the black Moodelle logo) — в руках у героев или у прохожих;
+- пакет Moodelle дома или в офисе: на стуле, на столе, у двери;
+- витрину или вывеску магазина Moodelle на улице, мимо которой идут герои;
+- фирменную коробку Moodelle.
+Правила:
+- {{count}} сцен(ы) с брендом, не в каждой; выбирай те, где это логично по сюжету (героиня с покупками, улица
+  с прохожими, дом после магазина);
+- не на нашей вещи и не закрывая её; не в сценах с планом close_up и insert (там бренд не разглядеть);
+- никаких других брендов и надписей;
+- brand — одна фраза ПО-АНГЛИЙСКИ для генератора кадров: что с логотипом и где в кадре («two passers-by in the
+  background carry cream paper shopping bags with the black Moodelle logo»). Без описания внешности героев."""
+BRAND_SCHEMA = {
+    "type": "object",
+    "properties": {"placements": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"scene": {"type": "integer"}, "brand": {"type": "string"}},
+        "required": ["scene", "brand"],
+        "additionalProperties": False,
+    }}},
+    "required": ["placements"],
+    "additionalProperties": False,
+}
+# В сценах с таким планом логотип не разглядеть
+NO_BRAND_SHOTS = ("close_up", "insert")
 ART_SCHEMA = {
     "type": "object",
     "properties": {
@@ -244,6 +272,7 @@ Reels, где решают первые 2 секунды. Критерии:
 - сюжет продолжает прошлые серии и библию, не повторяет их;
 - реплики живые и короткие, характеры героев узнаваемы;
 - наша вещь естественно в кадре, без рекламы; хотя бы в одной сцене она видна целиком (план wide или medium);
+- бренд Moodelle (поле brand: пакеты, вывеска) — естественно по сюжету, не навязчиво;
 - реплика успевает прозвучать за длительность сцены; планы и камера разнообразны;
 - правила видеомодели соблюдены:
 {FILTER_RULES}
@@ -461,6 +490,41 @@ async def _art_director(style: str, story: dict[str, Any], cast: list[StudioActo
     return await _ask("art_director", ART_PROMPT, prompt, ART_SCHEMA, max_tokens=4096)
 
 
+def brand_count(scenes: int) -> int:
+    """Сколько сцен с брендом: примерно треть серии, от одной до пяти."""
+    return max(1, min(5, round(scenes / 3)))
+
+
+async def _brand_manager(script: dict[str, Any], notes: str) -> None:
+    """Бренд-менеджер расставляет Moodelle по сценам (поле brand). Не ответил — серия без бренда, не без сценария."""
+    scenes = script["scenes"]
+    for scene in scenes:
+        scene.pop("brand", None)
+    if not scenes:
+        return
+    prompt = f"Сценарий серии (сцены по порядку, с номерами с 1):\n{_dump(scenes)}"
+    if notes:
+        prompt += f"\n\nПродюсер сказал про бренд:\n{notes}"
+    count = brand_count(len(scenes))
+    raw = await _ask("brand_manager", BRAND_PROMPT.replace("{count}", f"1–{count}"), prompt, BRAND_SCHEMA,
+                     effort="low", max_tokens=2048)
+    placed = 0
+    for item in (raw or {}).get("placements") or []:
+        n, brand = item.get("scene"), (item.get("brand") or "").strip()
+        if not brand or not isinstance(n, int) or not 1 <= n <= len(scenes) or placed >= count:
+            continue
+        scene = scenes[n - 1]
+        if scene.get("shot") in NO_BRAND_SHOTS or scene.get("brand"):
+            continue
+        scene["brand"] = brand[:300]
+        placed += 1
+
+
+def _brand_notes(verdict: dict[str, Any] | None) -> str:
+    return "\n".join(f"- {i['text']}" for i in (verdict or {}).get("issues") or []
+                     if re.search(r"moodelle|бренд|пакет|вывеск|логотип", i["text"], re.IGNORECASE))
+
+
 async def _director(brief: _Brief, story: dict[str, Any], cast: list[StudioActor], art: dict[str, Any] | None,
                     notes: str) -> dict[str, Any] | None:
     settings = get_settings()
@@ -543,6 +607,9 @@ async def _one_round(session: AsyncSession, brief: _Brief, story: dict[str, Any]
         art = await _art_director(brief.style, story, cast, brief.product, notes.get("art", "")) or art
     script = _merge(brief, story, art, await _director(brief, story, cast, art, notes.get("direction", "")))
     issues = studio.normalize(script, {a.slug for a in cast})
+    if not brief.ad:
+        # Продакт-плейсмент Moodelle — после режиссёра: бренд не ставится в крупные планы
+        await _brand_manager(script, _brand_notes(previous))
     missing = len(await studio.missing_portraits(session, script))
     studio.clamp_durations(script, missing)
     issues += studio.budget_issues(script, missing)

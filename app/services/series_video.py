@@ -17,6 +17,7 @@
 
 import asyncio
 import hashlib
+import io
 import json
 import logging
 import os
@@ -24,6 +25,8 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+
+from PIL import Image
 
 from app.ai import qc
 from app.config import get_settings
@@ -50,6 +53,22 @@ VIDEO_STYLE = ("Realistic cinematic short-series style, natural movement. The cl
                "as in the image. Speech is in Russian, clear and natural, lips synced. No subtitles, no text on screen, "
                "no background music.")
 VIDEO_NEGATIVE = "subtitles, text, watermark, logo, background music, morphing faces, changing clothes"
+# Сцена с продакт-плейсментом Moodelle (поле brand): логотип можно — только наш и только там, где задумано
+BRAND_FRAME_STYLE = ("Photorealistic vertical 9:16 frame from a cinematic short TV series, 35mm lens, "
+                     "realistic skin. No captions, no watermark, no other brands; the only logo is the Moodelle logo, "
+                     "exactly as in the logo image, only where the brand placement says.")
+BRAND_VIDEO = "Keep the Moodelle logo on the bags or sign unchanged and sharp, do not morph it."
+LOGO_PATH = Path(__file__).resolve().parent.parent / "site" / "static" / "logo.png"
+
+
+def _logo_jpeg() -> bytes:
+    """Логотип Moodelle с сайта на белом фоне — образец для генератора кадров."""
+    with Image.open(LOGO_PATH) as logo:
+        canvas = Image.new("RGB", (logo.width + 120, logo.height + 120), "white")
+        canvas.paste(logo, (60, 60), logo if logo.mode == "RGBA" else None)
+    buffer = io.BytesIO()
+    canvas.save(buffer, "JPEG", quality=92)
+    return buffer.getvalue()
 # Планы режиссёра словами для модели. На крупном плане и детали вещь не видна — её там не сверяем с товаром
 SHOT_PROMPTS = {
     "wide": "wide shot, full bodies and the surroundings visible",
@@ -182,8 +201,10 @@ class _Shoot:
     def describe(self, scene: dict[str, Any]) -> str:
         """Сцена словами для QC."""
         people = ", ".join(self.cast[c].name for c in scene["characters"] if c in self.cast) or "никого"
+        brand = (f"; задуман логотип Moodelle ({scene['brand']}) — наш логотип там не брак"
+                 if scene.get("brand") else "")
         return (f"план {scene.get('shot', 'medium')}; {scene.get('location') or scene.get('place', '')}; "
-                f"{scene.get('action', '')}; в кадре: {people}")
+                f"{scene.get('action', '')}; в кадре: {people}{brand}")
 
     def avoid(self) -> list[str]:
         return list(self.script.get("avoid") or [])
@@ -217,7 +238,9 @@ def _frame_key(shoot: _Shoot, scene: dict[str, Any], first: str) -> str:
     return _fingerprint(quality.image_model(shoot.mode), scene.get("place"), scene.get("location"),
                         scene.get("action"), scene.get("shot"), scene.get("lighting"), people,
                         shoot.script.get("outfit"), shoot.wears(scene), shoot.script.get("look"), shoot.others(scene),
-                        shoot.avoid(), _prompts(scene).get("keyframe"), first)
+                        shoot.avoid(), _prompts(scene).get("keyframe"), first,
+                        # Бренд — только если есть: отпечатки прежних сцен без бренда не меняются
+                        *([scene["brand"]] if scene.get("brand") else []))
 
 
 def _clip_key(shoot: _Shoot, scene: dict[str, Any], frame_key: str) -> str:
@@ -236,7 +259,7 @@ def _frame_prompt(shoot: _Shoot, scene: dict[str, Any], refs: list[str], fix: st
     cast, script = shoot.cast, shoot.script
     people = "; ".join(f"{cast[c].name}: {cast[c].appearance}" for c in scene["characters"] if c in cast)
     shot = SHOT_PROMPTS.get(scene.get("shot", ""), SHOT_PROMPTS["medium"])
-    lines = [FRAME_STYLE]
+    lines = [BRAND_FRAME_STYLE if scene.get("brand") else FRAME_STYLE]
     if script.get("look"):
         lines.append(f"Look of the episode: {script['look']}")
     if keyframe := _prompts(scene).get("keyframe"):
@@ -257,6 +280,8 @@ def _frame_prompt(shoot: _Shoot, scene: dict[str, Any], refs: list[str], fix: st
         )
     for slug, costume in shoot.others(scene).items():
         lines.append(f"{cast[slug].name} wears: {costume}.")
+    if scene.get("brand"):
+        lines.append(f"Brand placement: {scene['brand']}. The logo must match the logo image exactly.")
     if refs:
         lines.append("Reference images: " + "; ".join(refs) + ".")
     if avoid := shoot.avoid():
@@ -279,6 +304,10 @@ async def _draw(shoot: _Shoot, scene: dict[str, Any], previous: bytes | None, fi
         if member and member.portrait:
             images.append(fal.data_uri(member.portrait))
             refs.append(f"image {len(images)} — {member.name}'s face and hair, keep them identical")
+    if scene.get("brand"):
+        images.append(fal.data_uri(_logo_jpeg()))
+        refs.append(f"image {len(images)} — the Moodelle logo: reproduce it exactly, only on the items in the brand "
+                    "placement")
     if previous is not None:
         images.append(fal.data_uri(previous))
         refs.append(f"image {len(images)} — previous shot of this episode: keep the characters' looks, outfits "
@@ -345,6 +374,8 @@ async def _generate_clip(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any
         said = f"The speaker is {speaker.name}, {speaker.appearance}.{voice} Says in Russian: «{scene['line']}»"
     camera = f" Camera: {scene['camera']}." if scene.get("camera") else ""
     extra = f" Important: {fix}" if fix else ""
+    if scene.get("brand"):
+        extra = f" {BRAND_VIDEO}{extra}"
     engineered = _prompts(scene)
     action = engineered.get("motion") or f"{scene.get('action', '')}{camera}"
     sound = engineered.get("sfx") or scene.get("sound", "")
@@ -352,7 +383,8 @@ async def _generate_clip(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any
         f"{action} {said} Sound: {sound}. {VIDEO_STYLE}{extra}",
         f"The people in the image talk calmly with small natural gestures. {said} {VIDEO_STYLE}{extra}",
     ]
-    negative = ", ".join([VIDEO_NEGATIVE, *shoot.avoid()])
+    base_negative = VIDEO_NEGATIVE.replace("logo, ", "") if scene.get("brand") else VIDEO_NEGATIVE
+    negative = ", ".join([base_negative, *shoot.avoid()])
     for attempt, prompt in enumerate(prompts):
         shoot.spent(n, "video", int(scene.get("duration", 8)) * VIDEO_PRICE_SEC)
         try:
