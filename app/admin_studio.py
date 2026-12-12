@@ -21,14 +21,14 @@ from app.ai import owner, prompter
 from app.ai.series import parse_script
 from app.db import SessionLocal
 from app.models import ChannelPost, Product, StudioActor, StudioMessage, StudioTrack
-from app.services import fal, final_qc, jobs, keyframes, music, quality, shot_recipes, studio, wb_keyframes
+from app.services import ab_variants, fal, final_qc, jobs, keyframes, music, quality, shot_recipes, studio, wb_keyframes
 from app.config import get_settings
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import (
-    STATUS_LABELS, allow_despite_qc, restart_episode_script, start_generation, start_shooting, step_cost, step_message,
-    storyboard,
+    STATUS_LABELS, allow_despite_qc, choose_variant, restart_episode_script, start_generation, start_shooting,
+    start_variants, step_cost, step_message, storyboard,
 )
-from app.services.series_video import VIDEO_PRICE_SEC, delete_episode_files, episode_path, frame_path
+from app.services.series_video import VIDEO_PRICE_SEC, delete_episode_files, episode_path, frame_path, variant_path
 
 TABS = {"episodes": "🎞 Серии", "chat": "💬 Чат со студией", "cast": "🎭 Актёры", "music": "🎵 Музыка",
         "bible": "📖 Библия и стиль"}
@@ -56,6 +56,20 @@ async def _episode(session: AsyncSession, post_id: Any) -> ChannelPost | None:
 def _video_url(post: ChannelPost) -> str | None:
     path = episode_path(post)
     return f"/media/episodes/{post.id}.mp4?v={int(path.stat().st_mtime)}" if path.exists() else None
+
+
+def _variants(post: ChannelPost, script: dict[str, Any]) -> list[dict[str, Any]]:
+    """A/B-варианты для страницы серии: вариант, адрес видео и куда он уходит."""
+    chosen = ab_variants.choice(script)
+    result = []
+    for variant in ab_variants.variants(script):
+        path = variant_path(post, variant["id"])
+        if not path.exists():
+            continue
+        result.append({**variant, "url": f"/media/episodes/{post.id}/variant/{variant['id']}.mp4"
+                                         f"?v={int(path.stat().st_mtime)}",
+                       "where": [p for p in ab_variants.PLATFORMS if chosen[p] == variant["id"]]})
+    return result
 
 
 def _portrait_url(actor: StudioActor) -> str | None:
@@ -154,6 +168,8 @@ class StudioView(BaseView):
             "can_publish": post.status == "draft" and episode_path(post).exists(),
             "final": script.get("final_qc") or {}, "final_text": final_qc.text(script),
             "final_blocking": final_qc.blocking_reasons(script),
+            "variants": _variants(post, script), "ab_choice": ab_variants.choice(script),
+            "platform_labels": ab_variants.PLATFORM_LABELS,
             "can_delete": post.status in ("draft", "failed", "script_ready", "storyboard"),
             "video": _video_url(post), "product": post.product,
             "costumes": "\n".join(f"{slug}: {outfit}" for slug, outfit in (script.get("costumes") or {}).items()),
@@ -294,6 +310,16 @@ class StudioView(BaseView):
             if not await restart_episode_script(session, post, request):
                 return _url("episode", post.id, err="Эту серию сейчас нельзя переписать")
             return _url("episode", post.id, msg="Агенты переписывают сценарий — 1–3 минуты")
+        if action == "ab_make":
+            if reason := await start_variants(session, post):
+                return _url("episode", post.id, err=f"Нельзя: {reason}")
+            return _url("episode", post.id, msg="Собираю A/B-варианты из снятых сцен (бесплатно) — 1–3 минуты")
+        if action == "ab_choose":
+            try:
+                await choose_variant(session, post, str(form.get("telegram", "")), str(form.get("instagram", "")))
+            except ValueError as e:
+                return _url("episode", post.id, err=str(e))
+            return _url("episode", post.id, msg="Выбор вариантов сохранён")
         if action in ("publish", "publish_force"):
             if post.status != "draft" or not episode_path(post).exists():
                 return _url("episode", post.id, err="Публикуется только снятая серия")

@@ -4,6 +4,7 @@
 - субтитры реплики — нижняя треть, выше зоны подписи и кнопок Reels (Reels часто смотрят без звука);
 - титр серии в первые секунды первой сцены («Своя в городе · серия N» и название);
 - плашка сверху — текст сцены (overlay) или оффер на сцене призыва рекламы;
+- крючок A/B-варианта (script["hook"]) — крупная надпись первые секунды вместо титра серии (#35);
 - короткие затемнения на стыках сцен и плавный звук — без резких щелчков.
 Картинки текста рисует Pillow (прозрачные PNG на весь кадр), склейку делает series_video по одной сцене —
 сервер с 1 ГБ памяти. Модель текст не рисует, поэтому он не искажается.
@@ -40,6 +41,7 @@ class Segment:
     subtitle: str = ""
     plate: str = ""
     title: tuple[str, str] | None = None
+    hook: str = ""  # крючок A/B-варианта — вместо титра первые TITLE_SECONDS секунд
     fade_in: bool = True
     fade_out: bool = True
 
@@ -60,8 +62,10 @@ def plan(script: dict[str, Any]) -> list[Segment]:
         title = None
         if i == 0 and script.get("number") and script.get("format", "series") == "series":
             title = (f"«{SERIES_TITLE}» · серия {script['number']}", str(script.get("title") or ""))
+        hook = str(script.get("hook") or "").strip()[:60] if i == 0 else ""
         segments.append(Segment(n=i + 1, subtitle=(scene.get("line") or "").strip() if subtitles else "",
-                                plate=plate[:60], title=title, fade_in=i > 0, fade_out=True))
+                                plate=plate[:60], title=None if hook else title, hook=hook, fade_in=i > 0,
+                                fade_out=True))
     return segments
 
 
@@ -103,12 +107,16 @@ def static_overlay(segment: Segment) -> bytes | None:
 
 
 def title_overlay(segment: Segment) -> bytes | None:
-    """Титр серии сверху — показывается первые TITLE_SECONDS секунд первой сцены."""
-    if segment.title is None:
+    """Титр серии или крючок A/B-варианта сверху — показывается первые TITLE_SECONDS секунд первой сцены."""
+    if not segment.title and not segment.hook:
         return None
-    series, title = segment.title
     layer = Image.new("RGBA", (WIDTH, HEIGHT), (0, 0, 0, 0))
     draw = ImageDraw.Draw(layer)
-    lines = [series] + ([f"«{title}»"] if title else [])
-    _boxed_lines(draw, lines, _font(48, "Bold"), top=PLATE_TOP)
+    if segment.hook:
+        # Крючок — крупно: он должен остановить ленту в первые секунды
+        font = _font(74, "Bold")
+        _boxed_lines(draw, _wrap(draw, segment.hook, font, SUBTITLE_MAX_WIDTH)[:3], font, top=PLATE_TOP + 80)
+    else:
+        series, title = segment.title
+        _boxed_lines(draw, [series] + ([f"«{title}»"] if title else []), _font(48, "Bold"), top=PLATE_TOP)
     return _png(layer)

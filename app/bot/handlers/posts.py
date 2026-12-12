@@ -9,12 +9,11 @@ from app.config import get_settings
 from app.models import ChannelPost, Product
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import (
-    allow_despite_qc, describe, publish_and_report, restart_episode_script, send_script_to_admins, start_generation,
-    start_shooting,
-    step_cost, step_message, storyboard,
+    allow_despite_qc, choose_variant, describe, publish_and_report, restart_episode_script, send_script_to_admins,
+    start_generation, start_shooting, start_variants, step_cost, step_message, storyboard, variants_keyboard,
 )
 from app.services.content_plan import create_daily_drafts, products_by_freshness
-from app.services import keyframes, music, quality, studio
+from app.services import ab_variants, keyframes, music, quality, studio
 from app.services.series_video import delete_episode_files, frame_path
 
 router = Router()
@@ -156,6 +155,38 @@ async def post_publish_despite_qc(callback: CallbackQuery, session: AsyncSession
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer("Публикую вопреки QC…")
     await publish_and_report(callback.bot, post.id, ("draft", "failed"))
+
+
+@router.callback_query(F.data.startswith("post:ab:"))
+async def post_ab_variants(callback: CallbackQuery, session: AsyncSession) -> None:
+    # A/B-варианты готового черновика: собираются из снятых сцен, fal.ai не тратится
+    post = await session.get(ChannelPost, int(callback.data.rsplit(":", 1)[1]))
+    if post is None:
+        await callback.answer("Ролик не найден.", show_alert=True)
+        return
+    if reason := await start_variants(session, post):
+        await callback.answer(reason[:190], show_alert=True)
+        return
+    await callback.answer("Собираю варианты…")
+    await callback.message.answer(f"🧪 Ролик #{post.id}: AI предлагает варианты B и C, монтаж соберёт их из уже "
+                                  "снятых сцен — бесплатно, ~1–3 минуты. Пришлю на выбор.")
+
+
+@router.callback_query(F.data.startswith("post:abset:"))
+async def post_ab_choose(callback: CallbackQuery, session: AsyncSession) -> None:
+    # post:abset:<id>:<telegram|instagram>:<буква>
+    _, _, post_id, platform, letter = callback.data.split(":")
+    post = await session.get(ChannelPost, int(post_id))
+    if post is None or post.status not in ("draft", "scheduled") or platform not in ab_variants.PLATFORMS:
+        await callback.answer("Этот ролик уже нельзя поменять.", show_alert=True)
+        return
+    try:
+        await choose_variant(session, post, **{platform: letter})
+    except ValueError as e:
+        await callback.answer(str(e)[:190], show_alert=True)
+        return
+    await callback.message.edit_reply_markup(reply_markup=variants_keyboard(post))
+    await callback.answer(f"{ab_variants.PLATFORM_LABELS[platform]}: вариант {letter}")
 
 
 @router.callback_query(F.data.startswith("post:rewrite:"))

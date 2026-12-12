@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.posts import RUBRICS, write_post
 from app.ai.series import parse_script
-from app.ai import prompter
+from app.ai import ab, prompter
 from app.ai.studio import make_script
 from app.config import get_settings
 from app.db import SessionLocal
@@ -27,10 +27,10 @@ from app.instagram import api as instagram
 from app.models import ChannelPost, StudioJob
 from app.services.broadcasts import format_local, utcnow
 from app.services.reel_video import ReelError, parse_reel, reel_video
-from app.services import fal, final_qc, jobs, keyframes, music, quality, studio, wb_keyframes
+from app.services import ab_variants, fal, final_qc, jobs, keyframes, music, quality, studio, wb_keyframes
 from app.services.series_video import (
     PORTRAIT_PRICE, EpisodeError, add_spend, delete_episode_files, delete_parts, draw_keyframes, episode_path,
-    clip_paths, frame_keys, frame_path, render_episode,
+    clip_paths, delete_variants, frame_keys, frame_path, render_episode, render_variant, variant_path,
 )
 from app.services.wb_images import product_photos
 from app.services.music import MUSIC_PRICE
@@ -101,6 +101,9 @@ def admin_keyboard(post: ChannelPost) -> InlineKeyboardMarkup:
     else:
         publish = InlineKeyboardButton(text="📢 Опубликовать сейчас", callback_data=f"post:publish:{post.id}")
     rows += [[publish], second]
+    if post.kind in studio.STUDIO_KINDS and post.status == "draft" and post.script and episode_path(post).exists():
+        # A/B-варианты собираются из уже снятых сцен — бесплатно (кроме одного вызова AI)
+        rows.append([InlineKeyboardButton(text="🧪 A/B-варианты", callback_data=f"post:ab:{post.id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -110,11 +113,16 @@ def describe(post: ChannelPost) -> str:
 
 
 async def _send_episode(bot: Bot, chat_id: int | str, post: ChannelPost) -> TgMessage:
-    """Видео серии с подписью и кнопками на WB. EpisodeError — серия ещё не снята."""
-    video = episode_path(post)
+    """Видео серии с подписью и кнопками на WB — вариант, выбранный для Telegram (#35; по умолчанию сама серия).
+    EpisodeError — серия ещё не снята."""
+    script = parse_script(post) if post.script else {}
+    video = variant_path(post, ab_variants.choice(script)["telegram"])
+    if not video.exists():
+        video = episode_path(post)
     if not video.exists():
         raise EpisodeError("Видео серии не найдено — нажмите «Переснять»")
-    caption = post.text if len(post.text) <= CAPTION_LIMIT else post.text[: CAPTION_LIMIT - 1] + "…"
+    text = ab_variants.caption(script, post.text, "telegram")
+    caption = text if len(text) <= CAPTION_LIMIT else text[: CAPTION_LIMIT - 1] + "…"
     return await bot.send_video(
         chat_id, BufferedInputFile(video.read_bytes(), f"episode-{post.id}.mp4"),
         caption=caption, parse_mode="HTML", reply_markup=post_keyboard(post),
@@ -372,8 +380,10 @@ async def run_shoot_job(bot: Bot, job: StudioJob, stage: Callable[[str], Awaitab
             await session.commit()
             await _notify_admins(bot, f"🖼 Серия #{post.id}: не все кадры одобрены — сначала одобрите раскадровку.")
             return
-        # Прошлое видео снято по другому сценарию — опубликовать его с новой подписью нельзя
+        # Прошлое видео (и его A/B-варианты) снято по другому сценарию — опубликовать его с новой подписью нельзя
         episode_path(post).unlink(missing_ok=True)
+        delete_variants(post)
+        ab_variants.drop(script)
         try:
             await stage("music")
             await _ensure_music(session, script)
@@ -402,6 +412,86 @@ async def _final_review(post: ChannelPost, script: dict, cast: dict) -> dict:
                                  photos[0] if photos else None, expected)
 
 
+async def start_variants(session: AsyncSession, post: ChannelPost) -> str | None:
+    """Ставит в очередь сборку A/B-вариантов готового черновика. Возвращает причину отказа или None."""
+    if post.kind not in studio.STUDIO_KINDS or post.status != "draft" or not post.script:
+        return "A/B-варианты собираются только у снятого черновика студии"
+    if not episode_path(post).exists():
+        return "видео ещё не снято"
+    if await jobs.enqueue(session, post.id, "variants") is None:
+        return "у этого ролика уже идёт задача — дождитесь её"
+    return None
+
+
+async def run_variants_job(bot: Bot, job: StudioJob, stage: Callable[[str], Awaitable[None]]) -> None:
+    """Задача очереди «A/B-варианты»: AI предлагает B и C, монтаж собирает их из снятых сцен (fal не вызывается)."""
+    async with SessionLocal() as session:
+        post = await session.get(ChannelPost, job.post_id)
+        if post is None or post.status != "draft":
+            return
+        script = parse_script(post)
+        await stage("variants")
+        proposed = await ab.propose(script, re.sub(r"<[^>]+>", "", post.text), post.product.name)
+        if proposed is None:
+            raise jobs.Retryable("AI не предложил варианты")
+        cast = await studio.cast_members(session, script)
+        await stage("assembly")
+        for variant in proposed[1:]:
+            await render_variant(post, script, cast, variant)
+        script["variants"] = proposed
+        script.pop("ab", None)
+        post.script = json.dumps(script, ensure_ascii=False)
+        await session.commit()
+    await send_variants_to_admins(bot, post)
+
+
+async def fail_variants_job(bot: Bot, job: StudioJob, reason: str) -> None:
+    # Черновик остаётся как был — варианты просто не собрались
+    await _notify_admins(bot, f"⚠️ Ролик #{job.post_id}: A/B-варианты не собрались — {html.escape(reason[:300])}. "
+                              "Исходный черновик цел.")
+
+
+def variants_keyboard(post: ChannelPost) -> InlineKeyboardMarkup:
+    """Выбор варианта для каждой площадки; ✓ — текущий выбор."""
+    script = parse_script(post)
+    chosen = ab_variants.choice(script)
+    rows = [[InlineKeyboardButton(text=f"{'✓ ' if chosen[p] == v['id'] else ''}{ab_variants.PLATFORM_LABELS[p]}: {v['id']}",
+                                  callback_data=f"post:abset:{post.id}:{p}:{v['id']}")
+             for v in ab_variants.variants(script)] for p in ab_variants.PLATFORMS]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def send_variants_to_admins(bot: Bot, post: ChannelPost) -> None:
+    """Варианты B и C видео с подписями (A — уже присланный черновик) и выбор площадок."""
+    script = parse_script(post)
+    for chat_id in get_settings().admin_ids:
+        try:
+            for variant in ab_variants.variants(script)[1:]:
+                video = variant_path(post, variant["id"])
+                if not video.exists():
+                    continue
+                caption = (f"🧪 Вариант {variant['id']} — {variant['idea']}\n\n"
+                           + html.escape(variant["caption"] or re.sub(r"<[^>]+>", "", post.text)))
+                await bot.send_video(chat_id, BufferedInputFile(video.read_bytes(), f"{post.id}-{variant['id']}.mp4"),
+                                     caption=caption[:CAPTION_LIMIT], width=1080, height=1920, supports_streaming=True)
+            await bot.send_message(
+                chat_id, f"{html.escape(ab_variants.text(script))}\n\nA — исходный черновик выше. Какой вариант куда? "
+                         "Можно один везде или разные, чтобы сравнить. Потом — «📢 Опубликовать» в черновике.",
+                reply_markup=variants_keyboard(post))
+        except TelegramAPIError:
+            logger.exception("Не удалось отправить A/B-варианты %s админу %s", post.id, chat_id)
+
+
+async def choose_variant(session: AsyncSession, post: ChannelPost, telegram: str | None = None,
+                         instagram: str | None = None) -> dict[str, str]:
+    """Запоминает, какой вариант уходит в Telegram и Instagram. ValueError — такого варианта нет."""
+    script = parse_script(post)
+    chosen = ab_variants.choose(script, telegram, instagram)
+    post.script = json.dumps(script, ensure_ascii=False)
+    await session.commit()
+    return chosen
+
+
 async def fail_shoot_job(bot: Bot, job: StudioJob, reason: str) -> None:
     async with SessionLocal() as session:
         post = await session.get(ChannelPost, job.post_id)
@@ -413,7 +503,7 @@ async def fail_shoot_job(bot: Bot, job: StudioJob, reason: str) -> None:
 
 
 async def notify_job_retry(bot: Bot, job: StudioJob, reason: str, when) -> None:
-    what = {"script": "сценарий", "frames": "раскадровка"}.get(job.kind, "съёмка")
+    what = {"script": "сценарий", "frames": "раскадровка", "variants": "A/B-варианты"}.get(job.kind, "съёмка")
     await _notify_admins(
         bot, f"⏳ Серия #{job.post_id}: {what} — временный сбой ({html.escape(reason[:200])}). "
              f"Повторю в {format_local(when, '%H:%M')} (попытка {job.attempts + 1} из {job.max_attempts}); "
@@ -645,7 +735,12 @@ async def publish_instagram(session: AsyncSession, post: ChannelPost) -> str | N
             return None
         media_url, text = instagram.reel_video_url(post.id), parse_reel(post.text)[1]
     elif post.kind in VIDEO_KINDS:
-        media_url, text = instagram.episode_video_url(post.id), post.text
+        # Вариант, выбранный для Instagram (#35); по умолчанию — сама серия
+        script = parse_script(post) if post.script else {}
+        letter = ab_variants.choice(script)["instagram"]
+        media_url = (instagram.episode_video_url(post.id) if letter == "A"
+                     else instagram.episode_variant_url(post.id, letter))
+        text = ab_variants.caption(script, post.text, "instagram")
     elif post.product is not None:
         media_url, text = instagram.product_image_url(post.product), post.text
     else:
@@ -723,8 +818,9 @@ async def publish_and_report(bot: Bot, post_id: int, statuses: tuple[str, ...]) 
                 # Серия вышла: её события — в библию сериала
                 await studio.on_published(session, post)
             if post.kind in studio.STUDIO_KINDS:
-                # Черновые кадры и ролики больше не нужны
+                # Черновые кадры и ролики больше не нужны, как и варианты, которые никуда не ушли
                 delete_parts(post)
+                delete_variants(post, keep=tuple(ab_variants.choice(parse_script(post)).values()))
             await _notify_admins(
                 bot, "\n".join(filter(None, [f"✅ {describe(post).capitalize()} опубликован в канале.", instagram_note]))
             )

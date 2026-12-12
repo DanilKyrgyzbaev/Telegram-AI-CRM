@@ -78,6 +78,12 @@ def episode_video_url(post_id: int) -> str | None:
     return f"https://{domain}/media/episodes/{post_id}.mp4" if domain else None
 
 
+def episode_variant_url(post_id: int, letter: str) -> str | None:
+    """A/B-вариант ролика (#35) — Instagram скачивает его сам."""
+    domain = get_settings().domain
+    return f"https://{domain}/media/episodes/{post_id}/variant/{letter}.mp4" if domain else None
+
+
 def product_image_url(product: Product) -> str | None:
     """Публичная ссылка на фото товара с нашего сервера — Instagram скачивает картинку сам."""
     domain = get_settings().domain
