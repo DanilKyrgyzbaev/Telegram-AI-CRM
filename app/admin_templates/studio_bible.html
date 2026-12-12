@@ -1,0 +1,16 @@
+{% extends "studio_base.html" %}
+{% block studio %}
+<div class="card">
+  <div class="card-body">
+    <p class="text-secondary">
+      Суть сериала, тон, сюжетные линии и что уже было. Сценарист читает библию перед каждой серией.
+      После публикации серии студия сама дописывает сюда, что в ней изменилось.
+    </p>
+    <form method="POST">
+      <input type="hidden" name="action" value="save">
+      <textarea class="form-control mb-3" name="bible" rows="22" style="font-family: inherit">{{ bible }}</textarea>
+      <button class="btn btn-primary" type="submit">💾 Сохранить библию</button>
+    </form>
+  </div>
+</div>
+{% endblock %}

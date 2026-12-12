@@ -9,12 +9,14 @@
  critic: {score, verdict, strengths, issues: [{target, text, blocking}], rounds}}
 """
 
+import io
 import json
 import logging
 import shutil
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -144,6 +146,50 @@ async def generate_portrait(session: AsyncSession, actor: StudioActor, hint: str
     (cast_dir() / f"{actor.slug}.jpg").write_bytes(await fal.download(images[0]["url"]))
     actor.portrait_at = utcnow()
     await session.commit()
+
+
+async def save_portrait(session: AsyncSession, actor: StudioActor, data: bytes) -> str | None:
+    """Портрет, который загрузил владелец: приводим к JPEG до 1024 px. Возвращает ошибку или None."""
+    try:
+        image = Image.open(io.BytesIO(data))
+        image.thumbnail((1024, 1024))
+        buffer = io.BytesIO()
+        image.convert("RGB").save(buffer, "JPEG", quality=90)
+    except (OSError, Image.DecompressionBombError):
+        return "это не картинка (нужен JPG или PNG)"
+    (cast_dir() / f"{actor.slug}.jpg").write_bytes(buffer.getvalue())
+    actor.portrait_at = utcnow()
+    await session.commit()
+    return None
+
+
+ACTOR_FIELDS = ("name", "role", "appearance", "personality", "voice")
+
+
+async def upsert_actor(session: AsyncSession, slug: str, fields: dict[str, str]) -> tuple[StudioActor | None, str]:
+    """Новый актёр или правка существующего (пустые поля не меняются). Возвращает актёра и ответ для владельца."""
+    slug = clean_slug(slug)
+    if not slug:
+        return None, "slug — латиницей, например boss_irina."
+    fields = {k: v.strip() for k, v in fields.items() if k in ACTOR_FIELDS and v and v.strip()}
+    if fields.get("role", "main") not in ("main", "secondary"):
+        return None, "роль — main (главный) или secondary (второстепенный)."
+    if "name" in fields:
+        fields["name"] = fields["name"][:64]
+    actor = await actor_by_slug(session, slug)
+    if actor is None:
+        if not fields.get("name") or not fields.get("appearance"):
+            return None, "Для нового актёра нужны хотя бы имя и внешность."
+        actor = StudioActor(slug=slug, created_by="owner", **fields)
+        session.add(actor)
+        await session.commit()
+        return actor, f"Актёр {actor.name} ({slug}) добавлен; портрет нарисуется перед первой съёмкой с ним."
+    for field, value in fields.items():
+        setattr(actor, field, value)
+    actor.is_active = True
+    await session.commit()
+    note = " Внешность изменилась — портрет стоит перерисовать." if "appearance" in fields else ""
+    return actor, f"Актёр {actor.name} ({slug}) обновлён.{note}"
 
 
 async def ensure_portraits(session: AsyncSession, script: dict[str, Any]) -> None:
@@ -380,29 +426,46 @@ def _value(field: str, value: str, known: set[str]) -> Any:
     return value
 
 
-async def edit_script(session: AsyncSession, post: ChannelPost, scene_no: int, field: str, value: str) -> str:
-    """Правка одного поля сценария: scene_no ≥ 1 — поле сцены, 0 — поле серии. Возвращает ответ для владельца."""
+async def apply_edits(session: AsyncSession, post: ChannelPost, edits: list[tuple[int, str, str]]) -> list[str]:
+    """Правки сценария: (номер сцены или 0 — поле серии, поле, новое значение). Сохраняет, только если все правки
+    допустимы; возвращает ошибки для владельца (пусто — сохранено). Неизменённые поля пропускаются."""
     if post.kind != "episode" or post.status not in EDITABLE:
-        return f"Серию #{post.id} сейчас нельзя править (статус «{post.status}»)."
+        return [f"серию #{post.id} сейчас нельзя править (статус «{post.status}»)"]
     script = parse_script(post)
     scenes = script.get("scenes") or []
     if not scenes:
-        return f"У серии #{post.id} ещё нет сценария — сначала его напишут агенты."
+        return [f"у серии #{post.id} ещё нет сценария — сначала его напишут агенты"]
     known = {a.slug for a in await session.scalars(select(StudioActor))}
-    allowed = SCENE_FIELDS if scene_no else EPISODE_FIELDS
-    if field not in allowed:
-        return f"Поле «{field}» не правится. Можно: " + ", ".join(allowed)
-    if scene_no and not 1 <= scene_no <= len(scenes):
-        return f"В серии {len(scenes)} сцен(ы)."
-    try:
-        parsed = _value(field, value, known)
-    except ValueError as e:
-        return f"Не изменено: {e}."
-    target = scenes[scene_no - 1] if scene_no else script
-    target[field] = parsed
-    if scene_no and field == "speaker" and parsed not in target["characters"]:
-        target["characters"] = (target["characters"] + [parsed])[-2:]
-    await save_script(session, post, script)
+    errors, changed = [], False
+    for scene_no, field, value in edits:
+        where = f"сцена {scene_no}" if scene_no else "серия"
+        allowed = SCENE_FIELDS if scene_no else EPISODE_FIELDS
+        if field not in allowed:
+            errors.append(f"{where}: поле «{field}» не правится, можно: " + ", ".join(allowed))
+            continue
+        if scene_no and not 1 <= scene_no <= len(scenes):
+            errors.append(f"в серии {len(scenes)} сцен(ы)")
+            continue
+        target = scenes[scene_no - 1] if scene_no else script
+        try:
+            parsed = _value(field, value, known)
+        except ValueError as e:
+            errors.append(f"{where}, «{field}»: {e}")
+            continue
+        if parsed == target.get(field):
+            continue
+        target[field], changed = parsed, True
+        if scene_no and field == "speaker" and parsed not in target["characters"]:
+            target["characters"] = (target["characters"] + [parsed])[-2:]
+    if not errors and changed:
+        await save_script(session, post, script)
+    return errors
+
+
+async def edit_script(session: AsyncSession, post: ChannelPost, scene_no: int, field: str, value: str) -> str:
+    """Правка одного поля сценария: scene_no ≥ 1 — поле сцены, 0 — поле серии. Возвращает ответ для владельца."""
+    if errors := await apply_edits(session, post, [(scene_no, field, value)]):
+        return "Не изменено: " + "; ".join(errors) + "."
     where = f"сцене {scene_no}" if scene_no else "серии"
     note = " Видео снято по старому сценарию — нажмите «Снимать»: переснимутся только изменённые сцены." \
         if episode_path(post).exists() else ""

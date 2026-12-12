@@ -1,0 +1,177 @@
+{% extends "studio_base.html" %}
+{% block studio %}
+<div class="row g-3">
+  <div class="col-lg-8">
+    <div class="card mb-3">
+      <div class="card-body">
+        <div class="d-flex justify-content-between align-items-start">
+          <div>
+            <h3 class="mb-1">
+              {% if script.number %}Серия {{ script.number }} · {% endif %}«{{ script.title or "сценарий пишется…" }}»
+              <span class="text-secondary">#{{ post.id }}</span>
+            </h3>
+            {% if script.logline %}<div class="text-secondary">{{ script.logline }}</div>{% endif %}
+            {% if product %}<div class="small mt-1">👗 {{ names.get(script.wearer, script.wearer) }} в «{{ product.name }}»</div>{% endif %}
+          </div>
+          <span class="badge {{ badges.get(post.status, '') }} fs-5">{{ status_labels.get(post.status, post.status) }}</span>
+        </div>
+        {% if post.status == "generating" %}
+          <div class="alert alert-info mt-3 mb-0">✍️ Агенты пишут сценарий… Страница обновится сама.</div>
+        {% elif post.status == "shooting" %}
+          <div class="alert alert-info mt-3 mb-0">🎬 Идёт съёмка (3–8 минут)… Страница обновится сама.</div>
+        {% elif post.status == "failed" and post.error %}
+          <div class="alert alert-danger mt-3 mb-0">⚠️ {{ post.error }}{% if scenes %} — снятые сцены сохранены, «Снимать» доплатит только за недостающие.{% endif %}</div>
+        {% endif %}
+      </div>
+    </div>
+
+    {% if scenes %}
+    <form method="POST">
+      <input type="hidden" name="action" value="save">
+      {% set ro = "" if editable else "disabled" %}
+      <div class="card mb-3">
+        <div class="card-header"><h3 class="card-title">Серия</h3></div>
+        <div class="card-body row g-2">
+          <div class="col-md-6"><label class="form-label">Название</label>
+            <input class="form-control" name="ep_title" value="{{ script.title }}" {{ ro }}></div>
+          <div class="col-md-6"><label class="form-label">Кто носит нашу вещь</label>
+            <select class="form-select" name="ep_wearer" {{ ro }}>
+              {% for a in actors %}<option value="{{ a.slug }}" {% if a.slug == script.wearer %}selected{% endif %}>{{ a.name }}</option>{% endfor %}
+            </select></div>
+          <div class="col-12"><label class="form-label">Логлайн</label>
+            <input class="form-control" name="ep_logline" value="{{ script.logline }}" {{ ro }}></div>
+          <div class="col-12"><label class="form-label">Образ (по-английски; нашу вещь — только «the garment from the product photos»)</label>
+            <input class="form-control" name="ep_outfit" value="{{ script.outfit }}" {{ ro }}></div>
+          <div class="col-12"><label class="form-label">Подпись к Reels</label>
+            <textarea class="form-control" name="ep_caption" rows="2" {{ ro }}>{{ script.caption }}</textarea></div>
+        </div>
+      </div>
+
+      {% for s in scenes %}{% set n = loop.index %}
+      <div class="card mb-3">
+        <div class="card-header">
+          <h3 class="card-title">Сцена {{ n }} · {{ shot_labels.get(s.shot, s.shot) }} · {{ s.duration }} с</h3>
+        </div>
+        <div class="card-body row g-2">
+          <div class="col-md-8"><label class="form-label">Реплика (до 70 символов)</label>
+            <input class="form-control" name="s{{ n }}_line" value="{{ s.line }}" maxlength="70" {{ ro }}></div>
+          <div class="col-md-4"><label class="form-label">Говорит</label>
+            <select class="form-select" name="s{{ n }}_speaker" {{ ro }}>
+              {% for a in actors %}<option value="{{ a.slug }}" {% if a.slug == s.speaker %}selected{% endif %}>{{ a.name }}</option>{% endfor %}
+            </select></div>
+          <div class="col-md-4"><label class="form-label">В кадре (slug через запятую, 1–2)</label>
+            <input class="form-control" name="s{{ n }}_characters" value="{{ s.characters|join(', ') }}" {{ ro }}></div>
+          <div class="col-md-4"><label class="form-label">План</label>
+            <select class="form-select" name="s{{ n }}_shot" {{ ro }}>
+              {% for shot in shots %}<option value="{{ shot }}" {% if shot == s.shot %}selected{% endif %}>{{ shot_labels[shot] }}</option>{% endfor %}
+            </select></div>
+          <div class="col-md-4"><label class="form-label">Длительность</label>
+            <select class="form-select" name="s{{ n }}_duration" {{ ro }}>
+              {% for d in durations %}<option value="{{ d }}" {% if d == s.duration %}selected{% endif %}>{{ d }} с</option>{% endfor %}
+            </select></div>
+          <details class="col-12 mt-2">
+            <summary class="text-secondary">Для видеомодели (по-английски): место, действие, камера, свет, звук</summary>
+            <div class="row g-2 mt-1">
+              <div class="col-md-6"><label class="form-label">Место коротко</label>
+                <input class="form-control" name="s{{ n }}_place" value="{{ s.place }}" {{ ro }}></div>
+              <div class="col-md-6"><label class="form-label">Камера</label>
+                <input class="form-control" name="s{{ n }}_camera" value="{{ s.camera }}" {{ ro }}></div>
+              <div class="col-12"><label class="form-label">Локация подробно</label>
+                <textarea class="form-control" name="s{{ n }}_location" rows="2" {{ ro }}>{{ s.location }}</textarea></div>
+              <div class="col-12"><label class="form-label">Действие</label>
+                <textarea class="form-control" name="s{{ n }}_action" rows="2" {{ ro }}>{{ s.action }}</textarea></div>
+              <div class="col-md-6"><label class="form-label">Свет</label>
+                <input class="form-control" name="s{{ n }}_lighting" value="{{ s.lighting }}" {{ ro }}></div>
+              <div class="col-md-6"><label class="form-label">Звуки сцены (без музыки)</label>
+                <input class="form-control" name="s{{ n }}_sound" value="{{ s.sound }}" {{ ro }}></div>
+            </div>
+          </details>
+        </div>
+      </div>
+      {% endfor %}
+      {% if editable %}
+        <button class="btn btn-primary mb-3" type="submit">💾 Сохранить сценарий</button>
+        <span class="text-secondary small ms-2">После правки снятой серии переснимутся только изменённые сцены.</span>
+      {% endif %}
+    </form>
+    {% endif %}
+  </div>
+
+  <div class="col-lg-4">
+    {% if video %}
+    <div class="card mb-3">
+      <div class="card-body p-2">
+        <video src="{{ video }}" controls playsinline class="w-100 rounded" style="max-height: 70vh"></video>
+      </div>
+    </div>
+    {% endif %}
+
+    <div class="card mb-3">
+      <div class="card-header"><h3 class="card-title">Действия</h3></div>
+      <div class="card-body d-grid gap-2">
+        {% if can_shoot %}
+        <form method="POST" onsubmit="return confirm('Снимать серию за ~${{ '%.2f'|format(cost.total) }}? Деньги спишутся с fal.ai.')">
+          <input type="hidden" name="action" value="shoot">
+          <button class="btn btn-success w-100">🎬 {% if post.status == "failed" %}Доснять{% else %}Снимать{% endif %} (~${{ "%.2f"|format(cost.total) }})</button>
+        </form>
+        {% endif %}
+        {% if can_publish %}
+        <form method="POST" onsubmit="return confirm('Опубликовать серию в канал и Instagram?')">
+          <input type="hidden" name="action" value="publish">
+          <button class="btn btn-primary w-100">📢 Опубликовать</button>
+        </form>
+        {% endif %}
+        {% if editable %}
+        <form method="POST">
+          <input type="hidden" name="action" value="revise">
+          <textarea class="form-control mb-2" name="request" rows="2"
+                    placeholder="Что изменить: «финал смешнее», «учти советы продюсера», «добавь Лизу»"></textarea>
+          <button class="btn btn-outline-primary w-100">✏️ Переписать по просьбе (бесплатно)</button>
+        </form>
+        {% endif %}
+        {% if post.status in ("draft", "failed", "script_ready") %}
+        <form method="POST" onsubmit="return confirm('Написать совсем другой сюжет? Текущий сценарий и видео заменятся.')">
+          <input type="hidden" name="action" value="rewrite">
+          <button class="btn btn-outline-secondary w-100">🔄 Другой сюжет</button>
+        </form>
+        {% endif %}
+        {% if can_delete %}
+        <form method="POST" onsubmit="return confirm('Удалить серию #{{ post.id }}?')">
+          <input type="hidden" name="action" value="delete">
+          <button class="btn btn-outline-danger w-100">🗑 Удалить</button>
+        </form>
+        {% endif %}
+      </div>
+    </div>
+
+    {% if scenes %}
+    <div class="card mb-3">
+      <div class="card-header"><h3 class="card-title">💰 Съёмка</h3></div>
+      <div class="card-body">
+        <div class="fs-3 fw-bold">~${{ "%.2f"|format(cost.total) }} · {{ seconds }} с</div>
+        <div class="text-secondary small">
+          кадры {{ "%.2f"|format(cost.frames) }} + видео {{ "%.2f"|format(cost.video) }}{% if missing %} + портреты {{ "%.2f"|format(cost.portraits) }}{% endif %}
+        </div>
+        {% if missing %}<div class="small mt-2">🖼 Портрет нарисуется перед съёмкой: {{ missing|map(attribute="name")|join(", ") }}</div>{% endif %}
+      </div>
+    </div>
+
+    <div class="card mb-3">
+      <div class="card-header"><h3 class="card-title">🎯 Продюсер{% if critic.score %}: {{ critic.score }}/10{% endif %}</h3></div>
+      <div class="card-body">
+        {% if critic.strengths %}<p>{{ critic.strengths }}</p>{% endif %}
+        {% if blocking %}
+          <div class="text-danger fw-bold">⚠️ Замечания</div>
+          <ul class="text-danger">{% for t in blocking %}<li>{{ t }}</li>{% endfor %}</ul>
+        {% endif %}
+        {% if tips %}
+          <div class="fw-bold">💡 Советы</div>
+          <ul>{% for t in tips %}<li class="small">{{ t }}</li>{% endfor %}</ul>
+        {% endif %}
+        {% if critic.rounds %}<div class="text-secondary small">Кругов доработки: {{ critic.rounds }}</div>{% endif %}
+      </div>
+    </div>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}

@@ -103,24 +103,8 @@ async def run_studio_tool(name: str, args: dict[str, Any], session: AsyncSession
         return "\n".join(studio.actor_line(a, details=True) for a in actors) or "Актёров нет."
 
     if name == "update_actor":
-        slug = studio.clean_slug(args["slug"])
-        if not slug:
-            return "slug — латиницей, например boss_irina."
-        actor = await studio.actor_by_slug(session, slug)
-        fields = {k: args[k].strip() for k in ("name", "role", "appearance", "personality", "voice") if args[k].strip()}
-        if actor is None:
-            if not fields.get("name") or not fields.get("appearance"):
-                return "Для нового актёра нужны хотя бы name и appearance."
-            actor = StudioActor(slug=slug, created_by="owner", **fields)
-            session.add(actor)
-            await session.commit()
-            return f"Актёр {actor.name} ({slug}) добавлен; портрет нарисуется перед первой съёмкой с ним."
-        for field, value in fields.items():
-            setattr(actor, field, value[:64] if field == "name" else value)
-        actor.is_active = True
-        await session.commit()
-        note = " Внешность изменилась — портрет стоит перерисовать (redraw_portrait)." if "appearance" in fields else ""
-        return f"Актёр {actor.name} ({slug}) обновлён.{note}"
+        _, message = await studio.upsert_actor(session, args["slug"], args)
+        return message
 
     if name in ("remove_actor", "redraw_portrait"):
         actor = await studio.actor_by_slug(session, args["slug"])
