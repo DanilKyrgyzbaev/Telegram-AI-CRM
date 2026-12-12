@@ -47,16 +47,18 @@ PRODUCT_PHOTOS = 2
 # В каких местах ролика (доля длины) QC берёт кадры
 STILL_POINTS = (0.15, 0.5, 0.9)
 
+# Одна картинка: при нескольких образцах модель иногда рисует коллаж из вариантов кадра
+SINGLE = "One single photograph — no collage, no grid, no split panels."
 FRAME_STYLE = ("Photorealistic vertical 9:16 frame from a cinematic short TV series, 35mm lens, "
-               "realistic skin. No text, no captions, no logos, no watermark.")
+               f"realistic skin. {SINGLE} No text, no captions, no logos, no watermark.")
 VIDEO_STYLE = ("Realistic cinematic short-series style, natural movement. The clothes stay exactly "
                "as in the image. Speech is in Russian, clear and natural, lips synced. No subtitles, no text on screen, "
                "no background music.")
 VIDEO_NEGATIVE = "subtitles, text, watermark, logo, background music, morphing faces, changing clothes"
 # Сцена с продакт-плейсментом Moodelle (поле brand): логотип можно — только наш и только там, где задумано
 BRAND_FRAME_STYLE = ("Photorealistic vertical 9:16 frame from a cinematic short TV series, 35mm lens, "
-                     "realistic skin. No captions, no watermark, no other brands; the only logo is the Moodelle logo, "
-                     "exactly as in the logo image, only where the brand placement says.")
+                     f"realistic skin. {SINGLE} No captions, no watermark, no other brands; the only logo is "
+                     "the Moodelle logo, exactly as in the logo image, only where the brand placement says.")
 BRAND_VIDEO = "Keep the Moodelle logo on the bags or sign unchanged and sharp, do not morph it."
 LOGO_PATH = Path(__file__).resolve().parent.parent / "site" / "static" / "logo.png"
 
@@ -303,7 +305,7 @@ async def _draw(shoot: _Shoot, scene: dict[str, Any], previous: bytes | None, fi
         member = shoot.cast.get(slug)
         if member and member.portrait:
             images.append(fal.data_uri(member.portrait))
-            refs.append(f"image {len(images)} — {member.name}'s face and hair, keep them identical")
+            refs.append(f"image {len(images)} — {member.name}'s face, ethnicity, hair and build: keep them identical")
     if scene.get("brand"):
         images.append(fal.data_uri(_logo_jpeg()))
         refs.append(f"image {len(images)} — the Moodelle logo: reproduce it exactly, only on the items in the brand "

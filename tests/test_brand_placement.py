@@ -89,3 +89,7 @@ def test_long_mode_allows_a_minute_within_budget():
     seconds = sum(int(s["duration"]) for s in script["scenes"])
     assert 50 <= seconds <= 60
     assert studio.estimate_cost(script, 0)["total"] <= mode.budget
+
+
+def test_every_frame_prompt_forbids_collages():
+    assert "no collage" in series_video.FRAME_STYLE and "no collage" in series_video.BRAND_FRAME_STYLE
