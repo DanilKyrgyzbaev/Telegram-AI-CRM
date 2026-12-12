@@ -13,6 +13,7 @@ from app.models import ChannelPost, Product
 from app.services.post_card import post_card
 from app.services.reel_video import ReelError, reel_video
 from app.services.series_video import episode_path
+from app.services.music import music_file
 from app.services.studio import portrait_path
 from app.services.story_image import story_image
 from app.services.wb_images import product_photo
@@ -143,3 +144,12 @@ async def cast_portrait(slug: str = Path(pattern=r"^[a-z0-9_]{1,32}$")) -> FileR
     if path is None:
         raise HTTPException(status_code=404)
     return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@router.get("/media/music/{track_id}.mp3")
+async def music_track(track_id: int) -> FileResponse:
+    """Трек музыкальной библиотеки AI-студии — для прослушивания во вкладке AI Studio."""
+    path = music_file(track_id)
+    if path is None:
+        raise HTTPException(status_code=404)
+    return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "public, max-age=86400"})

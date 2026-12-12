@@ -230,6 +230,27 @@ class StudioActor(Base):
         return self.name
 
 
+class StudioTrack(Base):
+    """Трек из музыкальной библиотеки AI-студии: загрузил владелец или сочинил AI. Файл — var/media/music/<id>.mp3."""
+
+    __tablename__ = "studio_tracks"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(String(128))
+    # Настроение словами («лёгкий, ироничный, утро») — по нему режиссёр подбирает трек к серии
+    mood: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # upload — загрузил владелец, ai — сгенерирован
+    source: Mapped[str] = mapped_column(String(8), default="upload", server_default="upload")
+    # Запрос, по которому AI сочинил трек
+    prompt: Mapped[str] = mapped_column(Text, default="", server_default="")
+    duration: Mapped[float] = mapped_column(default=0, server_default="0")
+    is_active: Mapped[bool] = mapped_column(default=True, server_default=true())
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    def __str__(self) -> str:
+        return self.title
+
+
 class AppSetting(Base):
     """Значения, которые приложение меняет само (например, обновлённый токен Instagram)."""
 

@@ -14,6 +14,7 @@
 import copy
 import json
 import logging
+from dataclasses import dataclass, field
 from typing import Any
 
 import anthropic
@@ -24,7 +25,8 @@ from app.ai.manager import client
 from app.ai.series import LINE_LIMIT, SERIES_TITLE, episode_number, parse_script, previous_episodes
 from app.config import get_settings
 from app.models import ChannelPost, StudioActor
-from app.services import studio
+from app.services import music, studio
+from app.services.music import MUSIC_PRICE
 from app.services.studio import DURATIONS, FRAME_PRICE, MAX_SCENES, MIN_SCENES, SHOTS, VIDEO_PRICE_SEC
 
 logger = logging.getLogger(__name__)
@@ -165,6 +167,11 @@ DIRECTOR_PROMPT = f"""Ты — режиссёр и оператор реалис
   длиннее — 8 с; паузы и действие добавляют время.
 Бюджет: секунда видео ${VIDEO_PRICE_SEC:.2f}, кадр сцены ${FRAME_PRICE:.2f}; вся серия — не дороже ${{budget}}
 и не длиннее {{seconds}} с. Лучше короткие динамичные сцены, чем длинные.
+Музыка (music) — тихий фон под репликами на всю серию:
+- track_id — номер подходящего по настроению трека из библиотеки (ниже), mood — настроение по-русски;
+- если в библиотеке ничего не подходит — track_id 0 и generate_prompt: какую музыку сочинить, по-английски
+  (жанр, темп, инструменты, настроение; без голоса), это стоит до ${MUSIC_PRICE:.2f};
+- если серии лучше без музыки — track_id 0 и пустой generate_prompt.
 {FILTER_RULES}"""
 DIRECTION_SCHEMA = {
     "type": "object",
@@ -179,8 +186,14 @@ DIRECTION_SCHEMA = {
         },
         "required": ["shot", "camera", "lighting", "location", "duration"],
         "additionalProperties": False,
-    }}},
-    "required": ["scenes"],
+    }}, "music": {
+        "type": "object",
+        "properties": {"track_id": {"type": "integer"}, "mood": {"type": "string"},
+                       "generate_prompt": {"type": "string"}},
+        "required": ["track_id", "mood", "generate_prompt"],
+        "additionalProperties": False,
+    }},
+    "required": ["scenes", "music"],
     "additionalProperties": False,
 }
 DIRECTION_FIELDS = ("shot", "camera", "lighting", "location", "duration")
@@ -215,6 +228,17 @@ VERDICT_SCHEMA = {
     "required": ["score", "verdict", "strengths", "issues"],
     "additionalProperties": False,
 }
+
+
+@dataclass
+class _Brief:
+    """Что о серии знают все агенты и что не меняется между кругами доработки."""
+
+    context: str  # библиотека, актёры, прошлые серии, товар, пожелание владельца
+    style: str  # стиль сериала — для арт-директора
+    product: str
+    library: str  # музыкальная библиотека — для режиссёра
+    track_ids: set[int] = field(default_factory=set)
 
 
 def _dump(data: Any) -> str:
@@ -331,11 +355,12 @@ async def _art_director(style: str, story: dict[str, Any], cast: list[StudioActo
     return await _ask("art_director", ART_PROMPT, prompt, ART_SCHEMA, max_tokens=4096)
 
 
-async def _director(story: dict[str, Any], cast: list[StudioActor], art: dict[str, Any] | None,
+async def _director(brief: _Brief, story: dict[str, Any], cast: list[StudioActor], art: dict[str, Any] | None,
                     notes: str) -> dict[str, Any] | None:
     settings = get_settings()
     looks = {a.slug: {"name": a.name, "appearance": a.appearance} for a in cast}
-    prompt = f"Сценарий:\n{_dump(story)}\n\nАктёры:\n{_dump(looks)}"
+    prompt = (f"Сценарий:\n{_dump(story)}\n\nАктёры:\n{_dump(looks)}\n\n"
+              f"Музыкальная библиотека:\n{brief.library}")
     if art:
         prompt += f"\n\nОбраз серии от арт-директора (свет и цвет держи в нём): {art['look']}"
     if notes:
@@ -344,7 +369,8 @@ async def _director(story: dict[str, Any], cast: list[StudioActor], art: dict[st
     return await _ask("director", system, prompt, DIRECTION_SCHEMA, max_tokens=4096)
 
 
-def _merge(story: dict[str, Any], art: dict[str, Any] | None, direction: dict[str, Any] | None) -> dict[str, Any]:
+def _merge(brief: _Brief, story: dict[str, Any], art: dict[str, Any] | None,
+           direction: dict[str, Any] | None) -> dict[str, Any]:
     """Сценарий шоураннера + визуал арт-директора + решения режиссёра по каждой сцене.
     Кто из них не ответил — снимаем без его части (образ шоураннера, средний план)."""
     script = copy.deepcopy(story)
@@ -362,6 +388,10 @@ def _merge(story: dict[str, Any], art: dict[str, Any] | None, direction: dict[st
         script["costumes"] = {c["slug"].strip().lower(): c["outfit"].strip() for c in art["costumes"]
                               if c["outfit"].strip()}
         script["avoid"] = [a.strip() for a in art["avoid"] if a.strip()][:8]
+    chosen = (direction or {}).get("music") or {}
+    track_id = chosen.get("track_id") if chosen.get("track_id") in brief.track_ids else 0
+    script["music"] = {"track_id": track_id, "mood": chosen.get("mood", "").strip(),
+                       "generate_prompt": "" if track_id else chosen.get("generate_prompt", "").strip()}
     return script
 
 
@@ -376,20 +406,20 @@ def _notes(verdict: dict[str, Any], target: str) -> str:
     return "\n".join(f"- {i['text']}" for i in verdict["issues"] if i["target"] == target)
 
 
-async def _one_round(session: AsyncSession, context: str, style: str, product: str, story: dict[str, Any],
-                     cast: list[StudioActor], art: dict[str, Any] | None, notes: dict[str, str],
+async def _one_round(session: AsyncSession, brief: _Brief, story: dict[str, Any], cast: list[StudioActor],
+                     art: dict[str, Any] | None, notes: dict[str, str],
                      ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     """Один круг студии: кастинг → арт-директор (если сюжет или его образ надо менять) → режиссёр → проверка кодом
     (длина, цена) → продюсер. Возвращает сценарий, вердикт и визуал арт-директора (для следующего круга)."""
     await _casting(session, story, cast)
     if art is None or notes.get("art"):
-        art = await _art_director(style, story, cast, product, notes.get("art", "")) or art
-    script = _merge(story, art, await _director(story, cast, art, notes.get("direction", "")))
+        art = await _art_director(brief.style, story, cast, brief.product, notes.get("art", "")) or art
+    script = _merge(brief, story, art, await _director(brief, story, cast, art, notes.get("direction", "")))
     issues = studio.normalize(script, {a.slug for a in cast})
     missing = len(await studio.missing_portraits(session, script))
     studio.clamp_durations(script, missing)
     issues += studio.budget_issues(script, missing)
-    verdict = await _producer(context, script, issues) or {
+    verdict = await _producer(brief.context, script, issues) or {
         "score": 0, "verdict": "approve", "strengths": "", "issues": []
     }
     # Проблемы, которые код не смог починить, — тоже в замечания (их видит владелец)
@@ -410,8 +440,10 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
     cast = await studio.active_cast(session)
     number = await episode_number(session, post)
     context = await _context(session, post, cast, number)
-    style = await studio.get_style(session)
-    product = f"«{post.product.name}» ({post.product.category})"
+    tracks = await music.library(session)
+    brief = _Brief(context=context, style=await studio.get_style(session),
+                   product=f"«{post.product.name}» ({post.product.category})",
+                   library=music.library_text(tracks), track_ids={t.id for t in tracks})
     current = parse_script(post) if request else None
     notes: dict[str, str] = {}
     if current and (critic := current.get("critic")):
@@ -420,14 +452,14 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
         if story_notes := _notes(critic, "story"):
             request += f"\n\nЗамечания продюсера к этому варианту:\n{story_notes}"
         notes = {"art": _notes(critic, "art"), "direction": _notes(critic, "direction")}
-    story = await _showrunner(context, current, request)
+    story = await _showrunner(brief.context, current, request)
     if story is None:
         return None
 
     best: dict[str, Any] | None = None
     art: dict[str, Any] | None = None
     for round_no in range(1, MAX_ROUNDS + 1):
-        script, verdict, art = await _one_round(session, context, style, product, story, cast, art, notes)
+        script, verdict, art = await _one_round(session, brief, story, cast, art, notes)
         script["critic"], script["number"] = {**verdict, "rounds": round_no}, number
         if best is None or verdict["score"] >= best["critic"]["score"]:
             best = script
@@ -437,7 +469,7 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
         logger.info("Episode %s: producer returned script (score %s)", post.id, verdict["score"])
         notes = {"art": _notes(verdict, "art"), "direction": _notes(verdict, "direction")}
         if story_notes := _notes(verdict, "story"):
-            story = await _showrunner(context, script, "Продюсер вернул на доработку:\n" + story_notes) or story
+            story = await _showrunner(brief.context, script, "Продюсер вернул на доработку:\n" + story_notes) or story
             # Новый сюжет — арт-директор заново одевает героев
             art = None
     return best if len(best["scenes"]) >= MIN_SCENES else None

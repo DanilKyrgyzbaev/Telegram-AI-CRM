@@ -4,7 +4,8 @@
    актёров (одежда как на фото, лица те же): план и свет — от режиссёра, образ, костюмы и «избегать» —
    от арт-директора (app/ai/studio.py).
 2. Veo 3.1 Fast оживляет кадр: 4–8 секунд, движение камеры, русская реплика голосом актёра и звуки.
-3. ffmpeg склеивает сцены и карточку товара с ценой (как у Reels).
+3. ffmpeg склеивает сцены и карточку товара с ценой (как у Reels) и тихо подмешивает трек серии
+   (app/services/music.py).
 Сцена стоит $0,75–1,35 (кадр ~$0,15, секунда видео $0,15), поэтому:
 - QC (app/ai/qc.py) проверяет кадр до видео — бракованный кадр перерисовывается с подсказкой, а не оживляется;
   готовый ролик QC смотрит по трём кадрам и при браке переснимает один раз, если это влезает в бюджет серии;
@@ -27,7 +28,7 @@ from typing import Any
 from app.ai import qc
 from app.config import get_settings
 from app.models import ChannelPost
-from app.services import fal
+from app.services import fal, music
 from app.services.reel_video import END_SECONDS, FPS, HEIGHT, WIDTH, ReelError, _end_card, _render_lock
 from app.services.wb_images import product_photos
 
@@ -389,6 +390,24 @@ def _friendly(error: fal.FalError) -> str:
     return f"fal.ai: {error}"
 
 
+async def _add_music(script: dict[str, Any], video: Path) -> None:
+    """Трек серии под реплики. Не вышло — серия остаётся без музыки (заметка владельцу), оплаченное видео цело."""
+    settings = script.setdefault("music", {})
+    if not settings.get("track_id"):
+        return
+    track = music.music_file(int(settings["track_id"]))
+    if track is None:
+        settings["note"] = "трек не найден в библиотеке — серия без музыки"
+        return
+    mixed = video.with_name(f"{video.name}.music")
+    try:
+        await music.mix(video, track, mixed)
+    except music.MusicError as e:
+        settings["note"] = f"{e} — серия без музыки"
+        return
+    mixed.replace(video)
+
+
 def _raise_first_error(post: ChannelPost, results: list[Any]) -> None:
     for result in results:
         if isinstance(result, fal.FalError):
@@ -451,6 +470,7 @@ async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[s
                 partial.unlink(missing_ok=True)
                 logger.error("ffmpeg failed for episode %s: %s", post.id, stderr.decode(errors="replace")[-2000:])
                 raise EpisodeError("ffmpeg не смог склеить серию")
+        await _add_music(script, partial)
         # Переименование атомарно: Instagram и бот не увидят недописанный файл
         partial.rename(output)
     # В папке остаются только кадры и ролики этого сценария — для правок до публикации

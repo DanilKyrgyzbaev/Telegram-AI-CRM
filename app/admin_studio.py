@@ -17,13 +17,14 @@ from starlette.responses import RedirectResponse, Response
 
 from app.ai.series import parse_script
 from app.db import SessionLocal
-from app.models import ChannelPost, Product, StudioActor
-from app.services import fal, studio
+from app.models import ChannelPost, Product, StudioActor, StudioTrack
+from app.services import fal, music, studio
+from app.config import get_settings
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import STATUS_LABELS, restart_episode_script, start_generation, start_shooting
 from app.services.series_video import delete_episode_files, episode_path
 
-TABS = {"episodes": "🎞 Серии", "cast": "🎭 Актёры", "bible": "📖 Библия и стиль"}
+TABS = {"episodes": "🎞 Серии", "cast": "🎭 Актёры", "music": "🎵 Музыка", "bible": "📖 Библия и стиль"}
 # Пока серия пишется или снимается, страница обновляется сама — видно, когда всё готово
 REFRESH_SECONDS = 10
 # Портрет, который загружает владелец, — не больше (в байтах)
@@ -84,6 +85,10 @@ class StudioView(BaseView):
                 ))
                 context.update(actors=actors, portrait=_portrait_url, portrait_price=studio.PORTRAIT_PRICE)
                 template = "studio_cast.html"
+            elif tab == "music":
+                context.update(tracks=await music.library(session, active_only=False), price=music.MUSIC_PRICE,
+                               model=get_settings().studio_music_model)
+                template = "studio_music.html"
             elif tab == "bible":
                 context["bible"] = await studio.get_bible(session)
                 context["style"] = await studio.get_style(session)
@@ -135,6 +140,7 @@ class StudioView(BaseView):
             "costumes": "\n".join(f"{slug}: {outfit}" for slug, outfit in (script.get("costumes") or {}).items()),
             "avoid": "\n".join(script.get("avoid") or []),
             "qc": {int(n): r for n, r in (script.get("qc") or {}).items()},
+            "tracks": await music.library(session), "music": script.get("music") or {},
             "refresh": REFRESH_SECONDS if post.status in ("generating", "shooting") else 0,
         }
 
@@ -151,6 +157,8 @@ class StudioView(BaseView):
             return await self._episode_action(session, post, action, form)
         if tab == "cast":
             return await self._cast_action(session, action, form)
+        if tab == "music":
+            return await self._music_action(session, action, form)
         if tab == "bible" and action in ("save", "save_style"):
             text = str(form.get("text", "")).strip()
             if not text:
@@ -178,7 +186,7 @@ class StudioView(BaseView):
 
     async def _episode_action(self, session: AsyncSession, post: ChannelPost, action: str, form: FormData) -> str:
         if action == "save":
-            edits = [(0, f, str(form[f"ep_{f}"])) for f in studio.EPISODE_FIELDS if f"ep_{f}" in form]
+            edits = [(0, f, str(form[f"ep_{f}"])) for f in (*studio.EPISODE_FIELDS, "track") if f"ep_{f}" in form]
             for n in range(1, len(parse_script(post).get("scenes") or []) + 1):
                 edits += [(n, f, str(form[f"s{n}_{f}"])) for f in studio.SCENE_FIELDS if f"s{n}_{f}" in form]
             if errors := await studio.apply_edits(session, post, edits):
@@ -234,3 +242,38 @@ class StudioView(BaseView):
                 return _url("cast", err=f"Портрет не нарисован: {e}")
             message = f"Новый портрет {actor.name} готов."
         return _url("cast", msg=message)
+
+    async def _music_action(self, session: AsyncSession, action: str, form: FormData) -> str:
+        title, mood = str(form.get("title", "")), str(form.get("mood", ""))
+        if action == "upload":
+            file = form.get("file")
+            if not isinstance(file, UploadFile) or not file.filename:
+                return _url("music", err="Выберите аудиофайл")
+            try:
+                track = await music.add_upload(session, await file.read(music.UPLOAD_LIMIT + 1),
+                                               title or file.filename.rsplit(".", 1)[0], mood)
+            except music.MusicError as e:
+                return _url("music", err=f"Трек не добавлен: {e}")
+            return _url("music", msg=f"Трек #{track.id} «{track.title}» добавлен")
+        if action == "generate":
+            try:
+                track = await music.generate_track(session, title, mood, str(form.get("prompt", "")))
+            except (music.MusicError, fal.FalError) as e:
+                return _url("music", err=f"Трек не сочинён: {e}")
+            return _url("music", msg=f"AI сочинил трек #{track.id} «{track.title}»")
+        try:
+            track = await session.get(StudioTrack, int(str(form.get("track_id"))))
+        except ValueError:
+            track = None
+        if track is None:
+            return _url("music", err="Трек не найден")
+        if action == "delete":
+            await music.delete_track(session, track)
+            return _url("music", msg=f"Трек «{track.title}» удалён")
+        if action == "save":
+            track.title = (title.strip() or track.title)[:128]
+            track.mood = mood.strip()
+            track.is_active = form.get("is_active") == "on"
+            await session.commit()
+            return _url("music", msg=f"Трек «{track.title}» сохранён")
+        return _url("music")
