@@ -328,7 +328,9 @@ async def _draw(shoot: _Shoot, scene: dict[str, Any], previous: bytes | None, fi
 async def _frame(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any], previous: bytes | None,
                  note: str = "") -> bytes:
     """Кадр сцены из папки серии или новый. QC проверяет лица, вещь, анатомию и надписи; брак перерисовывается
-    с подсказкой. Вещь не как на товаре — серия не снимается дальше; прочие замечания — в отчёт владельцу."""
+    с подсказкой, пока есть попытки режима и запас бюджета. Не исправилось — кадр всё равно идёт в раскадровку
+    с пометкой QC: решает владелец (одобрить или перерисовать с пожеланием). Раньше раскадровка падала целиком,
+    а каждое «Доснять» снова оплачивало перерисовки спорного кадра."""
     if path.exists():
         return path.read_bytes()
     if wb_keyframes.keyframe_source(scene, shoot.script) == "wb_photo" and shoot.hero:
@@ -355,11 +357,9 @@ async def _frame(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any], previ
         logger.warning("Episode frame %s rejected by QC: %s", path, verdict.summary())
         first_problems = first_problems or verdict.summary()
     if not verdict.ok:
-        # Вещь не как на товаре — всегда брак; лицо не как на портрете — брак в кинематографичном режиме
-        if verdict.garment or (mode.face_blocking and verdict.face):
-            raise EpisodeError(f"на кадре сцены {n} брак после {record['frame_redraws'] + 1} попыток: "
-                               f"{verdict.summary()}")
-        record["notes"].append(f"кадр: {verdict.summary()}")
+        # Вещь или лицо не как на образце — особая пометка: на это владельцу смотреть в первую очередь
+        serious = verdict.garment or (mode.face_blocking and verdict.face)
+        record["notes"].append(f"{'⚠️ ' if serious else ''}кадр: {verdict.summary()}")
     elif first_problems:
         record["fixed"].append(f"кадр: {first_problems}")
     path.write_bytes(frame)
