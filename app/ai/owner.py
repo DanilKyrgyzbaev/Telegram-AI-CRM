@@ -66,7 +66,10 @@ SYSTEM_PROMPT = """Ты — помощник владельца магазина
 - Съёмка идёт в два шага: approve_shooting сначала рисует раскадровку (кадры ~$0.15 за сцену), она приходит
   владельцу на одобрение; «одобряю кадры», «кадр 2 перерисуй: …» — review_keyframes; оживление (Veo) — только
   после одобрения всех кадров.
-- Платно только approve_shooting / review_keyframes approve_all (съёмка до ${budget:.0f}) и redraw_portrait (~${portrait:.2f}): вызывай их, только если владелец прямо
+- Режимы качества (quality): ⚡ fast — быстрый до $3, 🎞 standard — до ${budget:.0f}, 🎬 cinematic — кино до $10
+  (строже к лицам, запас на пересъёмки). «Быстро/дёшево» — fast, «качественно/кино» — cinematic, иначе standard;
+  поменять у готового сценария — edit_script quality.
+- Платно только approve_shooting / review_keyframes approve_all и redraw_portrait (~${portrait:.2f}): вызывай их, только если владелец прямо
   просит снимать конкретную серию или перерисовать портрет, и назови цену.
 - Черновики готовятся в фоне и приходят владельцу отдельными сообщениями с кнопками — так и скажи, текст за AI не пересказывай.
 - Ничего не выдумывай: цифры и факты бери только из инструментов.
@@ -80,6 +83,9 @@ SYSTEM_PROMPT = """Ты — помощник владельца магазина
 
 PRODUCT_ID = {"type": "integer", "description": "Номер товара (#) из find_products; 0 — выбрать автоматически"}
 POST_ID = {"type": "integer", "description": "Номер поста (#)"}
+QUALITY = {"type": "string", "enum": ["fast", "standard", "cinematic"],
+           "description": "Режим: fast — быстрый (до $3, 20 с, без пересъёмок), standard — обычный (до $5), "
+                          "cinematic — кино (до $10, строже QC и запас на пересъёмки). Не сказано — standard"}
 
 TOOLS = [
     tool("find_products", "Ищет товары каталога по словам в названии или категории. Пустой запрос — весь каталог.",
@@ -94,11 +100,13 @@ TOOLS = [
     tool("create_episode", "Новая серия AI-сериала «Своя в городе»: агенты студии пишут сценарий (бесплатно) и присылают "
           f"владельцу на одобрение. Снимать (платно, до ${get_settings().studio_budget_usd:.0f}) — отдельно, "
           "approve_shooting.",
-          {"product_id": PRODUCT_ID, "wish": {"type": "string", "description": "Пожелание к сюжету или пустая строка"}}),
+          {"product_id": PRODUCT_ID, "wish": {"type": "string", "description": "Пожелание к сюжету или пустая строка"},
+           "quality": QUALITY}),
     tool("create_ad", "Рекламный ролик одного товара (Reels): аналитик разбирает вещь по фото и карточке WB, сценарист "
           "пишет ролик только по фактам (проблема → показ → польза → призыв), товарные кадры — с настоящих фото. "
           "Сценарий придёт владельцу на одобрение (бесплатно); съёмка — отдельно.",
-          {"product_id": PRODUCT_ID, "wish": {"type": "string", "description": "Пожелание к ролику или пустая строка"}}),
+          {"product_id": PRODUCT_ID, "wish": {"type": "string", "description": "Пожелание к ролику или пустая строка"},
+           "quality": QUALITY}),
     tool("prepare_today_plan", "Готовит черновики на сегодня по контент-плану (пост, сторис, Reels).", {}, strict=False),
     tool("list_posts", "Последние посты, сторис и Reels: номер, тип, статус, о чём, когда.",
           {"limit": {"type": "integer", "description": "Сколько показать, 1–20"}}, strict=False),
@@ -156,7 +164,8 @@ async def _run_tool(name: str, args: dict[str, Any], session: AsyncSession, bot:
         if product is None:
             return "Товар не найден или у него нет артикула WB."
         kind = "ad" if name == "create_ad" else "episode"
-        post = await _new_post(session, kind=kind, product_id=product.id, topic=args["wish"])
+        post = await _new_post(session, kind=kind, product_id=product.id, topic=args["wish"],
+                               quality=args.get("quality") or "standard")
         what = f"рекламный ролик #{post.id}" if kind == "ad" else f"серию #{post.id}"
         return f"Студия готовит {what} с «{product.name}»; сценарий придёт владельцу на одобрение через 1–3 минуты."
 

@@ -27,7 +27,7 @@ from app.instagram import api as instagram
 from app.models import ChannelPost, StudioJob
 from app.services.broadcasts import format_local, utcnow
 from app.services.reel_video import ReelError, parse_reel, reel_video
-from app.services import fal, jobs, keyframes, music, studio, wb_keyframes
+from app.services import fal, jobs, keyframes, music, quality, studio, wb_keyframes
 from app.services.series_video import (
     PORTRAIT_PRICE, EpisodeError, add_spend, delete_episode_files, delete_parts, draw_keyframes, episode_path,
     frame_keys, frame_path, render_episode,
@@ -223,6 +223,10 @@ async def send_script_to_admins(bot: Bot, session: AsyncSession, post: ChannelPo
     else:
         rows.append([InlineKeyboardButton(text=f"🖼 Нарисовать раскадровку (~${cost:.2f})",
                                           callback_data=f"post:shoot:{post.id}")])
+    current = quality.of(parse_script(post))
+    rows.append([InlineKeyboardButton(text=("✅ " if m.id == current.id else "") + m.label,
+                                      callback_data=f"post:q:{post.id}:{m.id}")
+                 for m in (quality.get(i) for i in quality.IDS)])
     rows.append([InlineKeyboardButton(text="🔄 Другой сюжет", callback_data=f"post:rewrite:{post.id}"),
                  InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}")])
     keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
@@ -553,7 +557,7 @@ async def step_cost(session: AsyncSession, post: ChannelPost, kind: str) -> floa
         # Кадры из фото WB бесплатные — считаем только те, что рисует модель
         to_draw = [k for k, scene in zip(keys, script.get("scenes") or [])
                    if k not in drawn and wb_keyframes.keyframe_source(scene, script) == "generated"]
-        return studio.keyframes_cost(len(to_draw), len(await studio.missing_portraits(session, script)))
+        return studio.keyframes_cost(len(to_draw), len(await studio.missing_portraits(session, script)), script)
     cost = studio.estimate_cost(script)
     return cost["video"] + cost["music"]
 

@@ -25,9 +25,9 @@ from app.ai.manager import client
 from app.ai.series import LINE_LIMIT, SERIES_TITLE, episode_number, parse_script, previous_episodes
 from app.config import get_settings
 from app.models import ChannelPost, StudioActor
-from app.services import music, shot_recipes, studio
+from app.services import music, quality, shot_recipes, studio
 from app.services.music import MUSIC_PRICE
-from app.services.studio import DURATIONS, FRAME_PRICE, MAX_SCENES, MIN_SCENES, SHOTS, VIDEO_PRICE_SEC
+from app.services.studio import DURATIONS, MIN_SCENES, SHOTS, VIDEO_PRICE_SEC
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +41,7 @@ FILTER_RULES = """- Фильтры видеомодели отклоняют ф�
 - Без насилия, алкоголя, курения, интимных сцен, чужих брендов и реальных людей."""
 
 SHOWRUNNER_PROMPT = f"""Ты — шоураннер и сценарист короткого сериала «{SERIES_TITLE}» для Reels магазина одежды{{shop}}.
-Серия — {MIN_SCENES}–{MAX_SCENES} сцен, всего до {{seconds}} секунд. Сериал смотрят ради героев и сюжета,
+Серия — {MIN_SCENES}–{{max_scenes}} сцен, всего до {{seconds}} секунд. Сериал смотрят ради героев и сюжета,
 а наша вещь живёт в кадре.
 
 Как пишешь:
@@ -107,7 +107,7 @@ STORY_SCHEMA = {
 STORY_FIELDS = tuple(STORY_SCHEMA["properties"])
 
 AD_WRITER_PROMPT = f"""Ты — сценарист коротких рекламных роликов (Reels, 9:16) для магазина одежды{{shop}}. Ролик продаёт ОДНУ вещь:
-{MIN_SCENES}–{MAX_SCENES} сцен, всего до {{seconds}} секунд. Цель — чтобы зритель захотел купить.
+{MIN_SCENES}–{{max_scenes}} сцен, всего до {{seconds}} секунд. Цель — чтобы зритель захотел купить.
 Структура (выбирай рецепт каждой сцене из каталога ниже, по смыслу):
 - первая сцена — крючок за 2 секунды: узнаваемая проблема или ситуация (problem_hook) — или сразу эффектный показ;
 - показ вещи целиком (product_reveal) и, если есть интересная деталь, — деталь (detail_insert): эти кадры берутся
@@ -201,7 +201,7 @@ DIRECTOR_PROMPT = f"""Ты — режиссёр и оператор реалис
 - location — подробное место по-английски: что в кадре, время суток, детали интерьера или улицы.
 - duration — {", ".join(map(str, DURATIONS))} секунд: реплике до 35 символов хватит 4 с, до 55 — 6 с,
   длиннее — 8 с; паузы и действие добавляют время.
-Бюджет: секунда видео ${VIDEO_PRICE_SEC:.2f}, кадр сцены ${FRAME_PRICE:.2f}; вся серия — не дороже ${{budget}}
+Бюджет: секунда видео ${VIDEO_PRICE_SEC:.2f}, кадр сцены ${{frame_price}}; вся серия — не дороже ${{budget}}
 и не длиннее {{seconds}} с. Лучше короткие динамичные сцены, чем длинные.
 Каталог рецептов (id: назначение):
 {{recipes}}
@@ -290,6 +290,7 @@ class _Brief:
     library: str  # музыкальная библиотека — для режиссёра
     track_ids: set[int] = field(default_factory=set)
     ad: bool = False  # рекламный ролик товара, а не серия
+    mode: quality.QualityMode = field(default_factory=lambda: quality.get(None))  # режим качества (#33)
 
 
 def _dump(data: Any) -> str:
@@ -341,7 +342,8 @@ async def _context(session: AsyncSession, post: ChannelPost, cast: list[StudioAc
     return "\n\n".join(parts)
 
 
-async def _showrunner(context: str, previous: dict[str, Any] | None, request: str) -> dict[str, Any] | None:
+async def _showrunner(context: str, previous: dict[str, Any] | None, request: str,
+                      mode: quality.QualityMode | None = None) -> dict[str, Any] | None:
     settings = get_settings()
     prompt = context
     if previous:
@@ -350,11 +352,14 @@ async def _showrunner(context: str, previous: dict[str, Any] | None, request: st
         prompt += f"\n\nПрошлый вариант сценария:\n{_dump(story)}\n\nЧто исправить:\n{request}\n" \
                   "Перепиши сценарий с учётом этого; удачное сохрани."
     shop = f" {settings.shop_name}" if settings.shop_name else ""
-    return await _ask("showrunner", SHOWRUNNER_PROMPT.format(shop=shop, seconds=settings.studio_max_seconds),
+    mode = mode or quality.get(None)
+    return await _ask("showrunner", SHOWRUNNER_PROMPT.format(shop=shop, seconds=mode.max_seconds,
+                                                             max_scenes=mode.max_scenes),
                       prompt, STORY_SCHEMA)
 
 
-async def _ad_writer(context: str, previous: dict[str, Any] | None, request: str) -> dict[str, Any] | None:
+async def _ad_writer(context: str, previous: dict[str, Any] | None, request: str,
+                     mode: quality.QualityMode | None = None) -> dict[str, Any] | None:
     """Сценарий рекламного ролика по фактам о товаре (вместо шоураннера серии)."""
     settings = get_settings()
     prompt = f"{context}\n\nКаталог рецептов (id: назначение):\n{shot_recipes.catalog_text('product_demo')}"
@@ -366,7 +371,9 @@ async def _ad_writer(context: str, previous: dict[str, Any] | None, request: str
     elif request:
         prompt += f"\n\nПожелание владельца: {request}"
     shop = f" {settings.shop_name}" if settings.shop_name else ""
-    story = await _ask("ad_writer", AD_WRITER_PROMPT.format(shop=shop, seconds=settings.studio_max_seconds),
+    mode = mode or quality.get(None)
+    story = await _ask("ad_writer", AD_WRITER_PROMPT.format(shop=shop, seconds=mode.max_seconds,
+                                                            max_scenes=mode.max_scenes),
                        prompt, AD_STORY_SCHEMA)
     if story:
         story["format"] = "product_demo"
@@ -450,7 +457,8 @@ async def _director(brief: _Brief, story: dict[str, Any], cast: list[StudioActor
         prompt += f"\n\nОбраз серии от арт-директора (свет и цвет держи в нём): {art['look']}"
     if notes:
         prompt += f"\n\nПродюсер просит исправить в съёмке:\n{notes}"
-    system = DIRECTOR_PROMPT.format(budget=f"{settings.studio_budget_usd:.2f}", seconds=settings.studio_max_seconds,
+    system = DIRECTOR_PROMPT.format(budget=f"{brief.mode.shoot_budget:.2f}", seconds=brief.mode.max_seconds,
+                                    frame_price=f"{quality.frame_price(brief.mode):.2f}",
                                     recipes=shot_recipes.catalog_text(story.get("format", "series")))
     return await _ask("director", system, prompt, DIRECTION_SCHEMA, max_tokens=4096)
 
@@ -460,6 +468,8 @@ def _merge(brief: _Brief, story: dict[str, Any], art: dict[str, Any] | None,
     """Сценарий шоураннера + визуал арт-директора + решения режиссёра по каждой сцене.
     Кто из них не ответил — снимаем без его части (образ шоураннера, средний план)."""
     script = copy.deepcopy(story)
+    # Режим — в каждом варианте сценария (сценарист при доработке его не возвращает)
+    script["quality"] = brief.mode.id
     shots = (direction or {}).get("scenes") or []
     for i, scene in enumerate(script["scenes"]):
         shot = shots[i] if i < len(shots) else {"shot": "medium", "duration": "8"}
@@ -541,7 +551,8 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
     tracks = await music.library(session)
     brief = _Brief(context=context, style=await studio.get_style(session),
                    product=f"«{post.product.name}» ({post.product.category})",
-                   library=music.library_text(tracks), track_ids={t.id for t in tracks}, ad=ad)
+                   library=music.library_text(tracks), track_ids={t.id for t in tracks}, ad=ad,
+                   mode=quality.get(post.quality))
     writer = _ad_writer if ad else _showrunner
     notes: dict[str, str] = {}
     if current and (critic := current.get("critic")):
@@ -550,7 +561,7 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
         if story_notes := _notes(critic, "story"):
             request += f"\n\nЗамечания продюсера к этому варианту:\n{story_notes}"
         notes = {"art": _notes(critic, "art"), "direction": _notes(critic, "direction")}
-    story = await writer(brief.context, current, request)
+    story = await writer(brief.context, current, request, brief.mode)
     if story is None:
         return None
 
@@ -571,7 +582,8 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
         logger.info("Episode %s: producer returned script (score %s)", post.id, verdict["score"])
         notes = {"art": _notes(verdict, "art"), "direction": _notes(verdict, "direction")}
         if story_notes := _notes(verdict, "story"):
-            story = await writer(brief.context, script, "Продюсер вернул на доработку:\n" + story_notes) or story
+            story = await writer(brief.context, script, "Продюсер вернул на доработку:\n" + story_notes,
+                                 brief.mode) or story
             # Новый сюжет — арт-директор заново одевает героев
             art = None
     return best if len(best["scenes"]) >= MIN_SCENES else None

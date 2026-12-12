@@ -16,13 +16,19 @@
           <option value="ad">📣 Рекламный ролик</option>
         </select>
       </div>
+      <div class="col-md-2">
+        <label class="form-label">Режим</label>
+        <select class="form-select" name="quality">
+          {% for m in modes %}<option value="{{ m.id }}" {% if m.id == "standard" %}selected{% endif %}>{{ m.label }} — до ${{ "%.0f"|format(m.budget) }}</option>{% endfor %}
+        </select>
+      </div>
       <div class="col-md-3">
         <label class="form-label">Товар</label>
         <select class="form-select" name="product_id" required>
           {% for p in products %}<option value="{{ p.id }}">#{{ p.id }} {{ p.name }}</option>{% endfor %}
         </select>
       </div>
-      <div class="col-md-5">
+      <div class="col-md-3">
         <label class="form-label">Пожелание (необязательно)</label>
         <input class="form-control" name="wish" placeholder="например: Аня идёт на свидание с Максом">
       </div>

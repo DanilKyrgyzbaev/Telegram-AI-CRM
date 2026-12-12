@@ -67,6 +67,8 @@ class Settings(BaseSettings):
     studio_max_seconds: int = 30
     # Модель кадров и портретов на fal.ai (для правки по образцам к ней добавляется /edit)
     studio_image_model: str = "fal-ai/nano-banana-pro"
+    # Модель кадров для быстрого режима (#33), например google/nano-banana-2.1 ($0,08); пусто — та же, что выше
+    studio_fast_image_model: str = ""
     # Модель музыки на fal.ai: fal-ai/lyria2 ($0,10 за 30 с, выбрана на слух) или cassetteai/music-generator
     # (дешевле — $0,02 за минуту)
     studio_music_model: str = "fal-ai/lyria2"
