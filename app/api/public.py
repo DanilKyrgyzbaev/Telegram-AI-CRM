@@ -142,13 +142,14 @@ async def episode_file(post_id: int, session: AsyncSession = Depends(get_session
 
 @router.get("/media/episodes/{post_id}/variant/{letter}.mp4")
 async def episode_variant_file(post_id: int, letter: str, session: AsyncSession = Depends(get_session)) -> FileResponse:
-    """A/B-вариант ролика (#35): Instagram скачивает выбранный, админ смотрит все. Буква варианта берётся
-    из сценария в базе, не из адреса запроса."""
+    """A/B-вариант ролика (#35): Instagram скачивает выбранный, админ смотрит все. Путь строится только из
+    постоянной буквы (A, B, C) варианта, который есть в сценарии в базе, — не из адреса запроса."""
     post = await session.get(ChannelPost, post_id)
-    variant = None
+    path = None
     if post is not None and post.kind in ("episode", "ad") and post.script:
-        variant = ab_variants.get(parse_script(post), letter)
-    path = variant_path(post, variant["id"]) if variant else None
+        script = parse_script(post)
+        known = next((v for v in ab_variants.LETTERS if v == letter and ab_variants.get(script, v)), None)
+        path = variant_path(post, known) if known else None
     if path is None or not path.exists():
         raise HTTPException(status_code=404)
     return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "public, max-age=300"})
