@@ -38,7 +38,7 @@ STUDIO_TOOLS = [
          "characters (slug через запятую), action, place, location, shot (wide/medium/close_up/over_shoulder/insert), "
          "camera, lighting, sound, duration (4/6/8). scene = 0 — поле серии: title, logline, caption, outfit, wearer "
          "(кто носит нашу вещь), summary, look (образ серии), costumes (строки «slug: одежда»), avoid (пункты по строкам), "
-         "quality (режим: fast / standard / cinematic — смета пересчитается). Описания для видео (action, place, location, camera, lighting, sound, outfit) "
+         "quality (режим: fast / standard / cinematic — смета пересчитается), subtitles (да / нет — субтитры реплик в ролике). Описания для видео (action, place, location, camera, lighting, sound, outfit) "
          "пиши по-английски.",
          {"post_id": EPISODE_ID, "scene": {"type": "integer"}, "field": {"type": "string"},
           "value": {"type": "string"}}),

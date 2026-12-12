@@ -93,6 +93,12 @@
             <select class="form-select" name="ep_wearer" {{ ro }}>
               {% for a in actors %}<option value="{{ a.slug }}" {% if a.slug == script.wearer %}selected{% endif %}>{{ a.name }}</option>{% endfor %}
             </select></div>
+          <div class="col-12">
+            <input type="hidden" name="ep_subtitles" value="нет">
+            <label class="form-check form-switch">
+              <input class="form-check-input" type="checkbox" name="ep_subtitles" value="да" {{ "checked" if script.subtitles is not false else "" }} {{ ro }}>
+              <span class="form-check-label">Субтитры реплик в ролике (Reels часто смотрят без звука)</span>
+            </label></div>
           <div class="col-12"><label class="form-label">🎵 Музыка</label>
             <select class="form-select" name="ep_track" {{ ro }}>
               <option value="0" {% if not music.track_id %}selected{% endif %}>
