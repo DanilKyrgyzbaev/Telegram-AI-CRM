@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import shutil
 import subprocess
 
 import pytest
@@ -53,6 +54,7 @@ def _video(tmp_path, name, seconds, color):
     return path
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="нет ffmpeg")
 def test_review_samples_the_assembled_video(tmp_path, monkeypatch):
     clips = [_video(tmp_path, "c1.mp4", 4, "red"), _video(tmp_path, "c2.mp4", 6, "blue")]
     episode = _video(tmp_path, "ep.mp4", 13, "green")  # 4 + 6 + карточка 3 с
