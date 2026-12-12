@@ -2,7 +2,7 @@ import secrets
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import BigInteger, ForeignKey, Numeric, String, Text, func, true
+from sqlalchemy import BigInteger, ForeignKey, Index, Numeric, String, Text, func, text, true
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
@@ -262,6 +262,41 @@ class StudioMessage(Base):
     # Откуда написал владелец: telegram или admin
     source: Mapped[str] = mapped_column(String(12), default="telegram", server_default="telegram")
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class StudioJob(Base):
+    """Задача AI-студии в надёжной очереди: написать сценарий серии или снять её (app/services/jobs.py).
+
+    Переживает перезапуск: задача с пропавшим «пульсом» снова ставится в очередь и продолжает с того места,
+    где остановилась (готовые кадры и ролики берутся из кэша). На одну серию — не больше одной активной задачи.
+    """
+
+    __tablename__ = "studio_jobs"
+    __table_args__ = (
+        Index("uq_studio_jobs_active_post", "post_id", unique=True,
+              postgresql_where=text("status IN ('queued', 'running')")),
+        Index("ix_studio_jobs_queue", "status", "run_after"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    post_id: Mapped[int] = mapped_column(ForeignKey("channel_posts.id", ondelete="CASCADE"))
+    kind: Mapped[str] = mapped_column(String(16))  # script — написать сценарий, shoot — снять серию
+    # queued — ждёт (в том числе повтора), running — выполняется, done — готово, failed — не вышло
+    status: Mapped[str] = mapped_column(String(16), default="queued", server_default="queued")
+    # Где сейчас задача: writing, portraits, music, prompts, frames, clips, assembly
+    stage: Mapped[str] = mapped_column(String(16), default="", server_default="")
+    request: Mapped[str] = mapped_column(Text, default="", server_default="")  # правка владельца к сценарию
+    attempts: Mapped[int] = mapped_column(default=0, server_default="0")
+    max_attempts: Mapped[int] = mapped_column(default=3, server_default="3")
+    error: Mapped[str | None] = mapped_column(Text)
+    # Не раньше этого времени (UTC) — пауза перед повтором после временного сбоя
+    run_after: Mapped[datetime] = mapped_column(default=_utcnow, server_default=func.now())
+    # «Пульс» выполняющейся задачи: если давно не обновлялся — исполнитель упал, задачу можно продолжить
+    heartbeat_at: Mapped[datetime | None]
+    worker: Mapped[str] = mapped_column(String(64), default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    started_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
 
 
 class AppSetting(Base):

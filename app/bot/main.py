@@ -7,6 +7,7 @@ from app.bot.handlers import broadcast, channel, chat, owner, posts, size, start
 from app.bot.keyboards import catalog_menu_button
 from app.bot.middlewares.db import DbSessionMiddleware
 from app.config import get_settings
+from app.services import jobs
 from app.services.channel_posts import recover_interrupted
 from app.services.scheduler import run_scheduler
 
@@ -30,11 +31,14 @@ async def main() -> None:
 
     # Отложенные рассылки (и созданные в боте, и через API) отправляет процесс бота
     scheduler = asyncio.create_task(run_scheduler(bot))
+    # Надёжная очередь AI-студии: сценарии и съёмки серий выполняет только бот, по одной
+    worker = asyncio.create_task(jobs.run_worker(bot))
     try:
         # chat_member (подписки на канал) Telegram присылает, только если запросить явно
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         scheduler.cancel()
+        worker.cancel()
 
 
 if __name__ == "__main__":

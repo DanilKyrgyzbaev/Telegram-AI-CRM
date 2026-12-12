@@ -5,6 +5,7 @@ import html
 import json
 import logging
 import re
+from collections.abc import Awaitable, Callable
 
 import aiohttp
 from aiogram import Bot
@@ -21,10 +22,10 @@ from app.ai.studio import make_script
 from app.config import get_settings
 from app.db import SessionLocal
 from app.instagram import api as instagram
-from app.models import ChannelPost
+from app.models import ChannelPost, StudioJob
 from app.services.broadcasts import format_local, utcnow
 from app.services.reel_video import ReelError, parse_reel, reel_video
-from app.services import fal, music, studio
+from app.services import fal, jobs, music, studio
 from app.services.series_video import EpisodeError, delete_episode_files, delete_parts, episode_path, render_episode
 from app.services.story_image import story_image
 from app.services.wb_images import CAPTION_LIMIT, product_photo
@@ -221,42 +222,48 @@ async def send_script_to_admins(bot: Bot, session: AsyncSession, post: ChannelPo
     await _notify_admins(bot, text[:3800] + hint, keyboard)
 
 
-async def write_episode_script(bot: Bot, post_id: int, request: str = "") -> None:
-    """Команда агентов пишет сценарий серии (это почти бесплатно) и присылает админам на одобрение.
+async def run_script_job(bot: Bot, job: StudioJob, stage: Callable[[str], Awaitable[None]]) -> None:
+    """Задача очереди «написать сценарий»: команда агентов пишет его (почти бесплатно) и присылает на одобрение.
 
-    request — правка владельца к текущему сценарию; пусто — новый сюжет.
+    job.request — правка владельца к текущему сценарию; пусто — новый сюжет. AI не ответил — jobs.Retryable
+    (очередь повторит), окончательная неудача — fail_script_job.
     """
+    await stage("writing")
     async with SessionLocal() as session:
-        post = await session.get(ChannelPost, post_id)
+        post = await session.get(ChannelPost, job.post_id)
         if post is None:
             return
-        try:
-            script = await make_script(session, post, request)
-        except Exception:
-            # Любой сбой — серия не должна зависнуть «в работе» без кнопок
-            logger.exception("Episode %s script crashed", post_id)
-            script = None
+        script = await make_script(session, post, job.request)
         if script is None:
-            # Правка не удалась — прошлый сценарий остаётся в силе
-            post.status = "script_ready" if request and post.script else "failed"
-            post.error = "AI не написал сценарий"
-            await session.commit()
-            await _notify_admins(bot, f"⚠️ AI не написал сценарий серии #{post_id} — попробуйте ещё раз.")
-            return
-        if not request:
+            raise jobs.Retryable("AI не написал сценарий")
+        if not job.request:
             # Новый сюжет — старое видео и снятые сцены к нему не подходят
             delete_episode_files(post)
         await studio.save_script(session, post, script)
         await send_script_to_admins(bot, session, post)
 
 
-async def shoot_episode(bot: Bot, post_id: int) -> None:
-    """Съёмка одобренного сценария (статус shooting ставит studio.claim_shooting). Сама не публикуется никогда.
+async def fail_script_job(bot: Bot, job: StudioJob, reason: str) -> None:
+    async with SessionLocal() as session:
+        post = await session.get(ChannelPost, job.post_id)
+        if post is None:
+            return
+        # Правка не удалась — прошлый сценарий остаётся в силе
+        post.status = "script_ready" if job.request and post.script else "failed"
+        post.error = reason
+        await session.commit()
+    await _notify_admins(bot, f"⚠️ AI не написал сценарий серии #{job.post_id}: {html.escape(reason)}\n"
+                              "Попробуйте ещё раз — «Другой сюжет» или «Переписать».")
 
-    Снятые сцены сохраняются: повторная съёмка доснимает только изменённые и недостающие.
+
+async def run_shoot_job(bot: Bot, job: StudioJob, stage: Callable[[str], Awaitable[None]]) -> None:
+    """Задача очереди «снять серию» (статус shooting ставит studio.claim_shooting). Сама не публикуется никогда.
+
+    Снятые сцены сохраняются в кэше: повтор после сбоя или перезапуска доснимает только недостающие.
+    Временные сбои уходят наверх — очередь повторит; окончательная неудача — fail_shoot_job.
     """
     async with SessionLocal() as session:
-        post = await session.get(ChannelPost, post_id)
+        post = await session.get(ChannelPost, job.post_id)
         if post is None:
             return
         script = parse_script(post)
@@ -264,30 +271,43 @@ async def shoot_episode(bot: Bot, post_id: int) -> None:
         episode_path(post).unlink(missing_ok=True)
         try:
             # Новым героям сначала рисуем портреты — по ним рисуются все их кадры
+            await stage("portraits")
             await studio.ensure_portraits(session, script)
+            await stage("music")
             await _ensure_music(session, script)
             cast = await studio.cast_members(session, script)
             # Промпт-инженер пишет промпты для сцен без них (или изменённых) — по финальному сценарию
+            await stage("prompts")
             await prompter.ensure_prompts(script, cast)
-            await render_episode(post, script, cast)
-        except Exception as e:
-            # Любой сбой (в том числе сеть до fal.ai) — серия не должна зависнуть «снимается» без кнопок;
-            # снятые сцены сохранены, «Доснять» доплатит только за недостающие
-            if isinstance(e, (EpisodeError, fal.FalError)):
-                reason = str(e)
-            else:
-                logger.exception("Episode %s shooting crashed", post_id)
-                reason = f"непредвиденная ошибка ({type(e).__name__})"
-            # Отчёт QC по уже снятым сценам сохраняется
+            await render_episode(post, script, cast, on_stage=stage)
+        except BaseException:
+            # Отчёт QC и промпты по уже снятым сценам сохраняются — повтор возьмёт их
             post.script = json.dumps(script, ensure_ascii=False)
-            post.status, post.error = "failed", reason
             await session.commit()
-            await _episode_failed(bot, post, reason)
-            return
+            raise
         post.script = json.dumps(script, ensure_ascii=False)
         post.status, post.error = "draft", None
         await session.commit()
     await send_draft_to_admins(bot, post)
+
+
+async def fail_shoot_job(bot: Bot, job: StudioJob, reason: str) -> None:
+    async with SessionLocal() as session:
+        post = await session.get(ChannelPost, job.post_id)
+        if post is None:
+            return
+        post.status, post.error = "failed", reason
+        await session.commit()
+        await _episode_failed(bot, post, reason)
+
+
+async def notify_job_retry(bot: Bot, job: StudioJob, reason: str, when) -> None:
+    what = "сценарий" if job.kind == "script" else "съёмка"
+    await _notify_admins(
+        bot, f"⏳ Серия #{job.post_id}: {what} — временный сбой ({html.escape(reason[:200])}). "
+             f"Повторю в {format_local(when, '%H:%M')} (попытка {job.attempts + 1} из {job.max_attempts}); "
+             "уже готовое не переделывается.",
+    )
 
 
 async def _ensure_music(session: AsyncSession, script: dict) -> None:
@@ -304,9 +324,12 @@ async def _ensure_music(session: AsyncSession, script: dict) -> None:
 async def recover_interrupted(bot: Bot) -> None:
     """Серии, которые писались или снимались при перезапуске бота, иначе так и висели бы «в работе»."""
     async with SessionLocal() as session:
+        # Серии «в работе», у которых нет задачи в очереди (их начали до появления очереди задач)
+        active = select(StudioJob.post_id).where(StudioJob.status.in_(("queued", "running")))
         posts = list(await session.scalars(
             select(ChannelPost).where(ChannelPost.kind == "episode",
-                                      ChannelPost.status.in_(("generating", "shooting")))
+                                      ChannelPost.status.in_(("generating", "shooting")),
+                                      ChannelPost.id.not_in(active))
         ))
         for post in posts:
             if post.status == "generating" and post.script:
@@ -336,11 +359,10 @@ async def generate(bot: Bot, post_id: int, autopublish: bool = False, request: s
             select(ChannelPost.kind, ChannelPost.status).where(ChannelPost.id == post_id)
         )).one_or_none() or (None, None)
     if kind == "episode":
-        # Серия: сценарий → одобрение админа → съёмка (платно) → черновик → публикация
-        if status == "shooting":
-            await shoot_episode(bot, post_id)
-        else:
-            await write_episode_script(bot, post_id, request)
+        # Серия: сценарий → одобрение админа → съёмка (платно) → черновик → публикация. Это долгая и платная работа —
+        # она идёт через надёжную очередь задач (её выполняет бот, app/services/jobs.py)
+        async with SessionLocal() as session:
+            await jobs.enqueue(session, post_id, "shoot" if status == "shooting" else "script", request)
         return
     async with SessionLocal() as session:
         post = await session.get(ChannelPost, post_id)

@@ -35,3 +35,54 @@ def budget(monkeypatch):
     monkeypatch.setattr(settings, "studio_budget_usd", 5.0)
     monkeypatch.setattr(settings, "studio_max_seconds", 30)
     return settings
+
+
+# ── Тестовая база для очереди задач ────────────────────────────────────
+# Отдельная база crm_test на том же сервере Postgres (рабочую базу тесты не трогают).
+# Её нет — тесты очереди пропускаются: createdb -O crm crm_test
+
+import asyncio  # noqa: E402
+import os  # noqa: E402
+from contextlib import asynccontextmanager  # noqa: E402
+
+
+def _test_db_url() -> str:
+    from app.config import get_settings
+
+    return os.environ.get("TEST_DATABASE_URL") or get_settings().database_url.rsplit("/", 1)[0] + "/crm_test"
+
+
+@asynccontextmanager
+async def _test_db():
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.db import Base
+
+    engine = create_async_engine(_test_db_url())
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(text("TRUNCATE studio_jobs, channel_posts RESTART IDENTITY CASCADE"))
+        yield async_sessionmaker(engine, expire_on_commit=False)
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture
+def db():
+    """Запускает async-тест с фабрикой сессий тестовой базы: db(lambda factory: coroutine)."""
+    async def probe():
+        async with _test_db():
+            return True
+    try:
+        asyncio.run(probe())
+    except Exception as e:  # нет базы или нет доступа
+        pytest.skip(f"нет тестовой базы ({_test_db_url()}): {e}")
+
+    def run(test):
+        async def body():
+            async with _test_db() as factory:
+                return await test(factory)
+        return asyncio.run(body())
+    return run

@@ -21,7 +21,7 @@ from app.ai import owner, prompter
 from app.ai.series import parse_script
 from app.db import SessionLocal
 from app.models import ChannelPost, Product, StudioActor, StudioMessage, StudioTrack
-from app.services import fal, music, shot_recipes, studio
+from app.services import fal, jobs, music, shot_recipes, studio
 from app.config import get_settings
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import STATUS_LABELS, restart_episode_script, start_generation, start_shooting
@@ -117,8 +117,10 @@ class StudioView(BaseView):
         rows = []
         for post in posts:
             script = parse_script(post)
+            job = await jobs.active_job(session, post.id)
             rows.append({
                 "post": post, "script": script, "score": (script.get("critic") or {}).get("score"),
+                "stage": jobs.STAGE_LABELS.get(job.stage, "в очереди") if job else "",
                 "cost": await studio.shoot_cost(session, post) if script.get("scenes") else None,
                 "seconds": studio.total_seconds(script),
                 "created": format_local(post.created_at, "%d.%m %H:%M"),
@@ -153,6 +155,8 @@ class StudioView(BaseView):
             "tracks": await music.library(session), "music": script.get("music") or {},
             "fresh": [prompter.has_prompts(script, s) for s in script.get("scenes") or []],
             "refresh": REFRESH_SECONDS if post.status in ("generating", "shooting") else 0,
+            "job": await jobs.last_job(session, post.id), "stage_labels": jobs.STAGE_LABELS,
+            "local": lambda value: format_local(value, "%d.%m %H:%M"),
         }
 
     # ── Действия ────────────────────────────────────────────────────────
