@@ -67,6 +67,8 @@ class Settings(BaseSettings):
     studio_max_seconds: int = 30
     # Модель кадров и портретов на fal.ai (для правки по образцам к ней добавляется /edit)
     studio_image_model: str = "fal-ai/nano-banana-pro"
+    # Модель музыки на fal.ai: cassetteai/music-generator ($0,02 за минуту) или fal-ai/lyria2 ($0,10 за 30 с)
+    studio_music_model: str = "cassetteai/music-generator"
     database_url: str = "postgresql+asyncpg://crm:crm@localhost:5432/crm"
     ai_model: str = "claude-opus-5-5"
     admin_api_key: str = ""

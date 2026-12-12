@@ -23,7 +23,7 @@ from app.instagram import api as instagram
 from app.models import ChannelPost
 from app.services.broadcasts import format_local, utcnow
 from app.services.reel_video import ReelError, parse_reel, reel_video
-from app.services import fal, studio
+from app.services import fal, music, studio
 from app.services.series_video import EpisodeError, delete_episode_files, delete_parts, episode_path, render_episode
 from app.services.story_image import story_image
 from app.services.wb_images import CAPTION_LIMIT, product_photo
@@ -257,6 +257,7 @@ async def shoot_episode(bot: Bot, post_id: int) -> None:
         try:
             # Новым героям сначала рисуем портреты — по ним рисуются все их кадры
             await studio.ensure_portraits(session, script)
+            await _ensure_music(session, script)
             await render_episode(post, script, await studio.cast_members(session, script))
         except Exception as e:
             # Любой сбой (в том числе сеть до fal.ai) — серия не должна зависнуть «снимается» без кнопок;
@@ -276,6 +277,17 @@ async def shoot_episode(bot: Bot, post_id: int) -> None:
         post.status, post.error = "draft", None
         await session.commit()
     await send_draft_to_admins(bot, post)
+
+
+async def _ensure_music(session: AsyncSession, script: dict) -> None:
+    """Трек, который заказал режиссёр, сочиняется перед съёмкой. Не вышло — серия будет без музыки, а не без видео."""
+    # Заметка о музыке от прошлой съёмки больше не верна
+    script.setdefault("music", {}).pop("note", None)
+    try:
+        await music.ensure_track(session, script)
+    except (music.MusicError, fal.FalError) as e:
+        logger.warning("Episode music was not generated: %s", e)
+        script["music"] = {**script.get("music", {}), "generate_prompt": "", "note": f"трек не сочинён: {e}"}
 
 
 async def recover_interrupted(bot: Bot) -> None:

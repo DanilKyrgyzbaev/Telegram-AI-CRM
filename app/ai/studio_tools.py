@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.series import parse_script
 from app.ai.tooling import tool
 from app.models import ChannelPost, StudioActor
-from app.services import fal, studio
+from app.services import fal, music, studio
 from app.services.channel_posts import STATUS_LABELS, restart_episode_script, start_shooting
 from app.services.studio import PORTRAIT_PRICE
 
@@ -50,6 +50,14 @@ STUDIO_TOOLS = [
     tool("redraw_portrait", f"Заново рисует портрет актёра (~${PORTRAIT_PRICE:.2f}). Только по прямой просьбе владельца. "
          "Лицо изменится во всех следующих сериях.",
          {"slug": SLUG, "hint": {"type": "string", "description": "Пожелание по-английски или пустая строка"}}),
+    tool("list_music", "Музыкальная библиотека студии: номер трека, название, настроение, длина.", {}),
+    tool("set_music", "Ставит трек из библиотеки в серию (0 — без музыки). Серия снова ждёт «Снимать»: переснимать "
+         "сцены не придётся — музыка подмешивается при склейке.",
+         {"post_id": EPISODE_ID, "track_id": {"type": "integer"}}),
+    tool("generate_music", f"AI сочиняет инструментальный трек (~${music.MUSIC_PRICE:.2f}) и кладёт в библиотеку. "
+         "Только по прямой просьбе владельца.",
+         {"title": {"type": "string"}, "mood": {"type": "string", "description": "Настроение по-русски"},
+          "prompt": {"type": "string", "description": "Какая музыка, по-английски: жанр, темп, инструменты"}}),
     tool("get_bible", "Документ сериала: bible — библия для сценариста (суть, тон, сюжетные линии, что уже было); "
          "style — стиль для арт-директора (оптика, свет, палитра, Do и Don't).",
          {"doc": DOC}),
@@ -122,6 +130,24 @@ async def run_studio_tool(name: str, args: dict[str, Any], session: AsyncSession
         except fal.FalError as e:
             return f"Портрет не нарисован: {e}"
         return f"Новый портрет {actor.name} готов — он будет во всех следующих сериях."
+
+    if name == "list_music":
+        return music.library_text(await music.library(session, active_only=False))
+
+    if name == "set_music":
+        post = await _episode(session, args["post_id"])
+        if post is None:
+            return f"Серии #{args['post_id']} нет."
+        if errors := await studio.apply_edits(session, post, [(0, "track", str(args["track_id"]))]):
+            return "Не изменено: " + "; ".join(errors) + "."
+        return f"Музыка серии #{post.id}: {(await studio.music_line(session, parse_script(post)))[2:]}."
+
+    if name == "generate_music":
+        try:
+            track = await music.generate_track(session, args["title"], args["mood"], args["prompt"])
+        except (music.MusicError, fal.FalError) as e:
+            return f"Трек не сочинён: {e}"
+        return f"Готово: трек #{track.id} «{track.title}» ({track.duration:.0f} с) в библиотеке."
 
     if name in ("get_bible", "edit_bible"):
         get, save, title = ((studio.get_style, studio.set_style, "Стиль сериала") if args["doc"] == "style"

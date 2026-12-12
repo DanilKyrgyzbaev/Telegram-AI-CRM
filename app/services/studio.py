@@ -22,8 +22,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.series import LINE_LIMIT, SERIES_TITLE, episode_caption, parse_script
 from app.config import get_settings
-from app.models import AppSetting, ChannelPost, StudioActor
-from app.services import fal
+from app.models import AppSetting, ChannelPost, StudioActor, StudioTrack
+from app.services import fal, music
 from app.services.broadcasts import utcnow
 from app.services.series_video import FRAME_PRICE, PORTRAIT_PRICE, VIDEO_PRICE_SEC, CastMember, episode_path
 
@@ -293,7 +293,9 @@ def estimate_cost(script: dict[str, Any], missing: int = 0) -> dict[str, float]:
     frames = len(script.get("scenes") or []) * FRAME_PRICE
     video = total_seconds(script) * VIDEO_PRICE_SEC
     portraits = missing * PORTRAIT_PRICE
-    return {"frames": frames, "video": video, "portraits": portraits, "total": frames + video + portraits}
+    track = music.MUSIC_PRICE if music.needs_generation(script) else 0.0
+    return {"frames": frames, "video": video, "portraits": portraits, "music": track,
+            "total": frames + video + portraits + track}
 
 
 def normalize(script: dict[str, Any], known: set[str]) -> list[str]:
@@ -398,9 +400,11 @@ async def script_text(session: AsyncSession, post: ChannelPost) -> str:
         lines.append(f"👗 {names.get(script.get('wearer', ''), script.get('wearer', ''))} в «{post.product.name}»")
     if script.get("look"):
         lines.append(f"🎨 Образ серии: {script['look']}")
+    lines.append(await music_line(session, script))
     missing = await missing_portraits(session, script)
     cost = estimate_cost(script, len(missing))
     portraits = f" + портреты {cost['portraits']:.2f}" if missing else ""
+    portraits += f" + музыка {cost['music']:.2f}" if cost["music"] else ""
     lines.append(f"💰 ~${cost['total']:.2f} (кадры {cost['frames']:.2f} + видео {cost['video']:.2f}{portraits}), "
                  f"{total_seconds(script)} с")
     if missing:
@@ -412,6 +416,17 @@ async def script_text(session: AsyncSession, post: ChannelPost) -> str:
     if tips := [i["text"] for i in critic.get("issues") or [] if not i.get("blocking")][:TIPS_SHOWN]:
         lines.append("💡 Советы продюсера:\n" + "\n".join(f"• {t}" for t in tips))
     return "\n".join(lines)
+
+
+async def music_line(session: AsyncSession, script: dict[str, Any]) -> str:
+    """Какая музыка в серии — для владельца."""
+    settings = script.get("music") or {}
+    if track_id := settings.get("track_id"):
+        track = await session.get(StudioTrack, int(track_id))
+        return f"🎵 Музыка: #{track_id} «{track.title if track else 'удалён'}»"
+    if settings.get("generate_prompt"):
+        return f"🎵 Музыка: AI сочинит перед съёмкой — {settings.get('mood') or settings['generate_prompt']}"
+    return "🎵 Без музыки"
 
 
 def qc_text(script: dict[str, Any]) -> str:
@@ -428,6 +443,8 @@ def qc_text(script: dict[str, Any]) -> str:
     for n in sorted(report, key=int):
         if notes := report[n].get("notes"):
             lines.append(f"⚠️ Сцена {n}: " + "; ".join(notes))
+    if note := (script.get("music") or {}).get("note"):
+        lines.append(f"🎵 {note}")
     return "\n".join(lines)
 
 
@@ -493,6 +510,18 @@ async def apply_edits(session: AsyncSession, post: ChannelPost, edits: list[tupl
     known = {a.slug for a in await session.scalars(select(StudioActor))}
     errors, changed = [], False
     for scene_no, field, value in edits:
+        if field == "track" and not scene_no:
+            # Трек серии: номер из библиотеки, 0 — без музыки
+            value = value.strip()
+            track = await session.get(StudioTrack, int(value)) if value.isdigit() and value != "0" else None
+            if value not in ("0", "") and track is None:
+                errors.append(f"трека «{value}» нет в библиотеке")
+                continue
+            current = script.get("music") or {}
+            new = {**current, "track_id": track.id if track else 0, "generate_prompt": ""}
+            if new != current:
+                script["music"], changed = new, True
+            continue
         where = f"сцена {scene_no}" if scene_no else "серия"
         allowed = SCENE_FIELDS if scene_no else EPISODE_FIELDS
         if field not in allowed:

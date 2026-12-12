@@ -1,0 +1,76 @@
+{% extends "studio_base.html" %}
+{% block studio %}
+<p class="text-secondary">
+  Тихий фон под репликами серии. Режиссёр сам подбирает трек по настроению, а если подходящего нет — заказывает
+  новый: AI сочинит его перед съёмкой и положит сюда. Когда герои говорят, музыка приглушается сама.
+  Для Instagram берите музыку, на которую у вас есть права, — AI-треки можно смело.
+</p>
+<div class="row g-3 mb-3">
+  <div class="col-lg-6">
+    <form method="POST" enctype="multipart/form-data" class="card h-100">
+      <input type="hidden" name="action" value="upload">
+      <div class="card-header"><h3 class="card-title">⬆️ Загрузить свой трек</h3></div>
+      <div class="card-body">
+        <input class="form-control mb-2" type="file" name="file" accept="audio/*" required>
+        <input class="form-control mb-2" name="title" placeholder="Название (по умолчанию — имя файла)">
+        <input class="form-control" name="mood" placeholder="Настроение: лёгкий, ироничный, утро в городе">
+        <small class="form-hint">MP3, M4A или WAV до 15 МБ. Настроение помогает режиссёру выбрать трек.</small>
+      </div>
+      <div class="card-footer"><button class="btn btn-primary">Загрузить</button></div>
+    </form>
+  </div>
+  <div class="col-lg-6">
+    <form method="POST" class="card h-100"
+          onsubmit="return confirm('Сочинить трек за ~${{ '%.2f'|format(price) }}? Деньги спишутся с fal.ai.')">
+      <input type="hidden" name="action" value="generate">
+      <div class="card-header"><h3 class="card-title">🎼 Сочинить AI-трек (~${{ "%.2f"|format(price) }})</h3></div>
+      <div class="card-body">
+        <input class="form-control mb-2" name="title" placeholder="Название, например «Утро Ани»">
+        <input class="form-control mb-2" name="mood" placeholder="Настроение по-русски: лёгкий, романтичный">
+        <textarea class="form-control" name="prompt" rows="2" required
+                  placeholder="По-английски: light acoustic guitar and soft claps, playful, 100 bpm"></textarea>
+        <small class="form-hint">Всегда без голоса. Модель: {{ model }}.</small>
+      </div>
+      <div class="card-footer"><button class="btn btn-primary">Сочинить</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="card">
+  <div class="table-responsive">
+    <table class="table table-vcenter card-table">
+      <thead><tr><th>#</th><th>Трек</th><th>Прослушать</th><th>Длина</th><th></th></tr></thead>
+      <tbody>
+      {% for t in tracks %}
+        <tr class="{% if not t.is_active %}opacity-50{% endif %}">
+          <td>#{{ t.id }}</td>
+          <td style="min-width: 280px">
+            <form method="POST" class="d-flex flex-column gap-1">
+              <input type="hidden" name="track_id" value="{{ t.id }}">
+              <input class="form-control form-control-sm fw-bold" name="title" value="{{ t.title }}">
+              <input class="form-control form-control-sm" name="mood" value="{{ t.mood }}" placeholder="настроение">
+              <div class="d-flex align-items-center gap-2">
+                <label class="form-check form-switch m-0">
+                  <input class="form-check-input" type="checkbox" name="is_active" {% if t.is_active %}checked{% endif %}>
+                  <span class="form-check-label small">режиссёр может выбрать</span>
+                </label>
+                <span class="badge {% if t.source == 'ai' %}bg-purple-lt{% else %}bg-blue-lt{% endif %}">{{ "AI" if t.source == "ai" else "загружен" }}</span>
+                <button class="btn btn-sm btn-primary ms-auto" name="action" value="save">💾</button>
+                <button class="btn btn-sm btn-outline-danger" name="action" value="delete"
+                        onclick="return confirm('Удалить трек «{{ t.title }}»?')">🗑</button>
+              </div>
+              {% if t.prompt %}<div class="small text-secondary">{{ t.prompt }}</div>{% endif %}
+            </form>
+          </td>
+          <td><audio controls preload="none" src="/media/music/{{ t.id }}.mp3" style="width: 260px"></audio></td>
+          <td>{{ "%.0f"|format(t.duration) }} с</td>
+          <td></td>
+        </tr>
+      {% else %}
+        <tr><td colspan="5" class="text-secondary">Треков пока нет — загрузите свой или сочините AI-трек.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

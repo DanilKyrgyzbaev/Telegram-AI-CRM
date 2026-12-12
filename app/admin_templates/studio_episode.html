@@ -38,6 +38,17 @@
             <select class="form-select" name="ep_wearer" {{ ro }}>
               {% for a in actors %}<option value="{{ a.slug }}" {% if a.slug == script.wearer %}selected{% endif %}>{{ a.name }}</option>{% endfor %}
             </select></div>
+          <div class="col-12"><label class="form-label">🎵 Музыка</label>
+            <select class="form-select" name="ep_track" {{ ro }}>
+              <option value="0" {% if not music.track_id %}selected{% endif %}>
+                {% if music.generate_prompt %}AI сочинит перед съёмкой: {{ music.mood or music.generate_prompt }}{% else %}без музыки{% endif %}
+              </option>
+              {% for t in tracks %}
+              <option value="{{ t.id }}" {% if t.id == music.track_id %}selected{% endif %}>#{{ t.id }} {{ t.title }}{% if t.mood %} — {{ t.mood }}{% endif %}</option>
+              {% endfor %}
+            </select>
+            {% if music.track_id %}<audio controls preload="none" src="/media/music/{{ music.track_id }}.mp3" class="mt-1 w-100"></audio>{% endif %}
+          </div>
           <div class="col-12"><label class="form-label">Логлайн</label>
             <input class="form-control" name="ep_logline" value="{{ script.logline }}" {{ ro }}></div>
           <div class="col-12"><label class="form-label">Образ (по-английски; нашу вещь — только «the garment from the product photos»)</label>

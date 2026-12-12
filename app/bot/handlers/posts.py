@@ -10,7 +10,7 @@ from app.services.channel_posts import (
     describe, publish_and_report, restart_episode_script, start_generation, start_shooting,
 )
 from app.services.content_plan import create_daily_drafts, products_by_freshness
-from app.services import studio
+from app.services import music, studio
 from app.services.series_video import delete_episode_files
 
 router = Router()
@@ -179,3 +179,24 @@ async def post_delete(callback: CallbackQuery, session: AsyncSession) -> None:
         await callback.message.edit_text("🗑 Черновик удалён.")
     else:
         await callback.answer("Этот пост уже нельзя удалить.", show_alert=True)
+
+
+@router.message(F.audio | F.document.mime_type.startswith("audio/"))
+async def music_upload(message: Message, session: AsyncSession) -> None:
+    # Владелец прислал трек — в музыкальную библиотеку студии. Подпись: «Название | настроение»
+    file = message.audio or message.document
+    if file.file_size and file.file_size > music.UPLOAD_LIMIT:
+        await message.answer("Файл больше 15 МБ — пришлите трек поменьше.")
+        return
+    title, _, mood = (message.caption or "").partition("|")
+    title = title.strip() or getattr(file, "title", None) or (file.file_name or "Трек").rsplit(".", 1)[0]
+    data = await message.bot.download(file)
+    try:
+        track = await music.add_upload(session, data.read(), title, mood)
+    except music.MusicError as e:
+        await message.answer(f"Трек не добавлен: {e}")
+        return
+    await message.answer(
+        f"🎵 Трек #{track.id} «{track.title}» ({track.duration:.0f} с) в библиотеке студии — режиссёр сможет выбрать его.\n"
+        f"Поставить в серию: «поставь трек {track.id} в серию N». Настроение можно указать в подписи: «Название | настроение»."
+    )
