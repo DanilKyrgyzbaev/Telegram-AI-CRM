@@ -50,5 +50,9 @@ async def episode_number(session: AsyncSession, post: ChannelPost) -> int:
 
 
 def episode_caption(script: dict[str, Any]) -> str:
-    """Подпись к серии в HTML-разметке Telegram (как у постов в канал)."""
-    return html.escape(script["caption"].strip(), quote=False) + caption_footer(script["number"])
+    """Подпись к серии или рекламному ролику в HTML-разметке Telegram (как у постов в канал)."""
+    caption = html.escape(script["caption"].strip(), quote=False)
+    if script.get("format") == "product_demo" or not script.get("number"):
+        # Рекламный ролик — не серия: без номера и названия сериала
+        return caption + "\n\n🤖 Видео создано с помощью AI"
+    return caption + caption_footer(script["number"])

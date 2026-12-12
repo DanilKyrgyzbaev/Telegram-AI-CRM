@@ -166,7 +166,7 @@ async def episode_frame(post_id: int, key: str = Path(pattern=r"^[0-9a-f]{12}$")
                         session: AsyncSession = Depends(get_session)) -> FileResponse:
     """Ключевой кадр раскадровки серии — для одобрения во вкладке AI Studio."""
     post = await session.get(ChannelPost, post_id)
-    if post is None or post.kind != "episode":
+    if post is None or post.kind not in ("episode", "ad"):
         raise HTTPException(status_code=404)
     # Файл берём из списка кадров в папке серии, а не собираем путь из адреса запроса
     wanted = f"frame-{key}.jpg"

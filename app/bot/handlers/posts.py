@@ -65,11 +65,22 @@ async def reel_command(message: Message, command: CommandObject, session: AsyncS
     start_generation(post.id)
 
 
+@router.message(Command("ad"))
+async def ad_command(message: Message, command: CommandObject, session: AsyncSession) -> None:
+    # /ad 12 — рекламный ролик товара #12; /ad <пожелание> — с пожеланием (товар — о котором дольше не писали).
+    # Аналитик разбирает товар по фото и карточке WB, сценарий приходит на одобрение, дальше — раскадровка
+    await _start_studio(message, command, session, "ad")
+
+
 @router.message(Command("series"))
 async def series_command(message: Message, command: CommandObject, session: AsyncSession) -> None:
     # /series — следующая серия AI-сериала с товаром, о котором дольше всего не писали; /series 12 — с товаром #12;
     # /series <пожелание> — с пожеланием к сюжету. Сначала агенты пишут сценарий (почти бесплатно) — он приходит
     # на одобрение; платная съёмка (~$4) — только по кнопке «Снимать», публикация — только после просмотра видео
+    await _start_studio(message, command, session, "episode")
+
+
+async def _start_studio(message: Message, command: CommandObject, session: AsyncSession, kind: str) -> None:
     if not get_settings().series_enabled:
         await message.answer("AI-сериал выключен: в .env не указан FAL_KEY.")
         return
@@ -87,13 +98,15 @@ async def series_command(message: Message, command: CommandObject, session: Asyn
     if product is None:
         await message.answer("Нет активных товаров с артикулом WB — не во что одеть героев.")
         return
-    post = ChannelPost(kind="episode", topic=topic, product_id=product.id, status="generating")
+    post = ChannelPost(kind=kind, topic=topic, product_id=product.id, status="generating")
     session.add(post)
     await session.commit()
-    await message.answer(
-        f"🎞 Студия пишет серию #{post.id} с «{product.name}»: шоураннер, режиссёр и продюсер — 1–3 минуты.\n"
-        "Пришлю сценарий на одобрение; снимать (платно) начнём только по кнопке «Снимать»."
-    )
+    if kind == "ad":
+        intro = (f"📣 Студия готовит рекламный ролик #{post.id} для «{product.name}»: аналитик разбирает товар, "
+                 "сценарист, режиссёр и продюсер — 1–3 минуты.")
+    else:
+        intro = f"🎞 Студия пишет серию #{post.id} с «{product.name}»: шоураннер, режиссёр и продюсер — 1–3 минуты."
+    await message.answer(intro + "\nПришлю сценарий на одобрение; снимать (платно) начнём только по кнопке.")
     start_generation(post.id)
 
 
@@ -128,7 +141,7 @@ async def post_publish(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("post:rewrite:"))
 async def post_rewrite(callback: CallbackQuery, session: AsyncSession) -> None:
     post = await session.get(ChannelPost, int(callback.data.rsplit(":", 1)[1]))
-    if post is not None and post.kind == "episode":
+    if post is not None and post.kind in studio.STUDIO_KINDS and (post.kind == "episode" or post.script):
         if not await restart_episode_script(session, post):
             await callback.answer("Эту серию сейчас нельзя переписать.", show_alert=True)
             return

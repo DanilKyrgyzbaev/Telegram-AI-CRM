@@ -126,8 +126,9 @@ def _overlay(plate: str) -> Image.Image:
     return layer
 
 
-def _end_card(photo_jpeg: bytes, name: str, price, article: int) -> Image.Image:
-    """Финальный кадр: размытое фото, карточка с названием, ценой и где купить."""
+def _end_card(photo_jpeg: bytes, name: str, price, article: int, offer: str = "") -> Image.Image:
+    """Финальный кадр: размытое фото, карточка с названием, ценой и где купить. offer — призыв рекламного ролика
+    (над карточкой), его пишет сценарист; цену и артикул всегда ставит код — не модель."""
     photo = Image.open(io.BytesIO(photo_jpeg)).convert("RGB")
     canvas = _cover(photo, WIDTH, HEIGHT).filter(ImageFilter.GaussianBlur(28))
     canvas = Image.blend(canvas, Image.new("RGB", canvas.size, INK), 0.45).convert("RGBA")
@@ -136,6 +137,11 @@ def _end_card(photo_jpeg: bytes, name: str, price, article: int) -> Image.Image:
     card_x0, card_y0, card_x1, card_y1 = 90, 520, WIDTH - 90, 1440
     ImageDraw.Draw(card).rounded_rectangle((card_x0, card_y0, card_x1, card_y1), radius=48, fill=CREAM)
     canvas.alpha_composite(card)
+    if offer:
+        offer_font = _font(60, "Bold")
+        offer_draw = ImageDraw.Draw(canvas)
+        _centered_lines(offer_draw, card_y0 - 200, _wrap(offer_draw, offer, offer_font, WIDTH - 160)[:2], offer_font,
+                        WHITE, 10)
 
     logo = Image.open(LOGO)
     logo_width = 340

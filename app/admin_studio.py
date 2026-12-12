@@ -49,7 +49,7 @@ async def _episode(session: AsyncSession, post_id: Any) -> ChannelPost | None:
         post = await session.get(ChannelPost, int(post_id))
     except (TypeError, ValueError):
         return None
-    return post if post and post.kind == "episode" else None
+    return post if post and post.kind in studio.STUDIO_KINDS else None
 
 
 def _video_url(post: ChannelPost) -> str | None:
@@ -114,7 +114,7 @@ class StudioView(BaseView):
 
     async def _episodes_context(self, session: AsyncSession) -> dict[str, Any]:
         posts = list(await session.scalars(
-            select(ChannelPost).where(ChannelPost.kind == "episode").order_by(ChannelPost.id.desc()).limit(50)
+            select(ChannelPost).where(ChannelPost.kind.in_(studio.STUDIO_KINDS)).order_by(ChannelPost.id.desc()).limit(50)
         ))
         rows = []
         for post in posts:
@@ -243,12 +243,14 @@ class StudioView(BaseView):
             product = None
         if product is None or not product.wb_article:
             return _url("episodes", err="Выберите товар с артикулом WB")
-        post = ChannelPost(kind="episode", status="generating", product_id=product.id,
+        kind = "ad" if form.get("kind") == "ad" else "episode"
+        post = ChannelPost(kind=kind, status="generating", product_id=product.id,
                            topic=str(form.get("wish", "")).strip())
         session.add(post)
         await session.commit()
         start_generation(post.id)
-        return _url("episode", post.id, msg="Агенты пишут сценарий — 1–3 минуты, страница обновится сама")
+        what = "Аналитик разбирает товар, агенты пишут рекламный сценарий" if kind == "ad" else "Агенты пишут сценарий"
+        return _url("episode", post.id, msg=f"{what} — 1–3 минуты, страница обновится сама")
 
     async def _episode_action(self, session: AsyncSession, post: ChannelPost, action: str, form: FormData) -> str:
         if action == "save":

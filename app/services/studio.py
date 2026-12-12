@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.series import LINE_LIMIT, SERIES_TITLE, episode_caption, parse_script
 from app.config import get_settings
 from app.models import AppSetting, ChannelPost, StudioActor, StudioTrack
-from app.services import fal, music, shot_recipes, storyboard
+from app.services import fal, music, shot_recipes, storyboard, wb_keyframes
 from app.services.shot_recipes import DURATIONS, SHOTS
 from app.services.broadcasts import utcnow
 from app.services.series_video import FRAME_PRICE, PORTRAIT_PRICE, VIDEO_PRICE_SEC, CastMember, episode_path
@@ -32,6 +32,8 @@ logger = logging.getLogger(__name__)
 
 # Длительности сцены, которые умеет Veo, и сколько сцен в серии
 MIN_SCENES, MAX_SCENES = 3, 5
+# Что делает студия: серии сериала и рекламные ролики товара — один конвейер (сценарий → раскадровка → видео)
+STUDIO_KINDS = ("episode", "ad")
 SHOT_LABELS = {"wide": "общий план", "medium": "средний план", "close_up": "крупный план",
                "over_shoulder": "через плечо", "insert": "деталь"}
 
@@ -296,7 +298,8 @@ def total_seconds(script: dict[str, Any]) -> int:
 
 def estimate_cost(script: dict[str, Any], missing: int = 0) -> dict[str, float]:
     """Цена съёмки в долларах. Перерисовки кадров (если вещь не совпала с товаром) — сверху, до +$0.15 за сцену."""
-    frames = len(script.get("scenes") or []) * FRAME_PRICE
+    # Кадры из фото WB (товарные планы, #32) не генерируются — бесплатно
+    frames = sum(1 for s in script.get("scenes") or [] if wb_keyframes.keyframe_source(s, script) == "generated") * FRAME_PRICE
     video = total_seconds(script) * VIDEO_PRICE_SEC
     portraits = missing * PORTRAIT_PRICE
     track = music.MUSIC_PRICE if music.needs_generation(script) else 0.0
@@ -415,7 +418,8 @@ async def script_text(session: AsyncSession, post: ChannelPost) -> str:
     if not script.get("scenes"):
         return f"У серии #{post.id} ещё нет сценария."
     names = {a.slug: a.name for a in await session.scalars(select(StudioActor))}
-    lines = [f"🎞 Серия {script.get('number', '?')} «{script.get('title', '')}» (#{post.id})"]
+    lines = [f"📣 Рекламный ролик «{script.get('title', '')}» (#{post.id})" if post.kind == "ad" else
+             f"🎞 Серия {script.get('number', '?')} «{script.get('title', '')}» (#{post.id})"]
     if script.get("logline"):
         lines.append(script["logline"])
     critic = script.get("critic") or {}
@@ -556,7 +560,7 @@ def _value(field: str, value: str, known: set[str]) -> Any:
 async def apply_edits(session: AsyncSession, post: ChannelPost, edits: list[tuple[int, str, str]]) -> list[str]:
     """Правки сценария: (номер сцены или 0 — поле серии, поле, новое значение). Сохраняет, только если все правки
     допустимы; возвращает ошибки для владельца (пусто — сохранено). Неизменённые поля пропускаются."""
-    if post.kind != "episode" or post.status not in EDITABLE:
+    if post.kind not in STUDIO_KINDS or post.status not in EDITABLE:
         return [f"серию #{post.id} сейчас нельзя править (статус «{post.status}»)"]
     script = parse_script(post)
     scenes = script.get("scenes") or []
@@ -639,7 +643,7 @@ async def claim_status(session: AsyncSession, post_id: int, statuses: tuple[str,
     None — серия уже в работе или ей нечего снимать."""
     claimed = await session.scalar(
         update(ChannelPost)
-        .where(ChannelPost.id == post_id, ChannelPost.kind == "episode",
+        .where(ChannelPost.id == post_id, ChannelPost.kind.in_(STUDIO_KINDS),
                ChannelPost.status.in_(statuses), ChannelPost.script != "")
         .values(status=new_status, error=None)
         .returning(ChannelPost.id)

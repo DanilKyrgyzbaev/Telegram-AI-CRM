@@ -54,6 +54,8 @@ SYSTEM_PROMPT = """Ты — помощник владельца магазина
   без товара (праздник, новости магазина): в Instagram он выйдет с фирменной карточкой вместо фото.
 - Ты же — глава AI-студии сериала «Своя в городе»: в студии шоураннер, режиссёр-оператор, кастинг и продюсер.
   «Новая серия», «следующая серия» — create_episode: агенты пишут сценарий, он приходит владельцу на одобрение.
+  «Реклама», «рекламный ролик», «ролик про худи» — create_ad: ролик одного товара по фактам из карточки WB
+  (без сериала и библии); дальше — тот же путь: сценарий → раскадровка → оживление.
   «Какие сценарии готовы», «что снимается» — studio_board; «покажи сценарий» — show_script.
   Просьбы изменить сюжет или настроение, «исправь замечания продюсера» — revise_script (для замечаний
   request: «Исправь замечания и учти советы продюсера»); точечные правки (реплика, план, длительность, кто носит
@@ -93,6 +95,10 @@ TOOLS = [
           f"владельцу на одобрение. Снимать (платно, до ${get_settings().studio_budget_usd:.0f}) — отдельно, "
           "approve_shooting.",
           {"product_id": PRODUCT_ID, "wish": {"type": "string", "description": "Пожелание к сюжету или пустая строка"}}),
+    tool("create_ad", "Рекламный ролик одного товара (Reels): аналитик разбирает вещь по фото и карточке WB, сценарист "
+          "пишет ролик только по фактам (проблема → показ → польза → призыв), товарные кадры — с настоящих фото. "
+          "Сценарий придёт владельцу на одобрение (бесплатно); съёмка — отдельно.",
+          {"product_id": PRODUCT_ID, "wish": {"type": "string", "description": "Пожелание к ролику или пустая строка"}}),
     tool("prepare_today_plan", "Готовит черновики на сегодня по контент-плану (пост, сторис, Reels).", {}, strict=False),
     tool("list_posts", "Последние посты, сторис и Reels: номер, тип, статус, о чём, когда.",
           {"limit": {"type": "integer", "description": "Сколько показать, 1–20"}}, strict=False),
@@ -143,15 +149,16 @@ async def _run_tool(name: str, args: dict[str, Any], session: AsyncSession, bot:
             return "Ничего не нашлось."
         return "\n".join(f"#{p.id} {p.name} [{p.category}] — {p.price:.0f} ₽" for p in products)
 
-    if name == "create_episode":
+    if name in ("create_episode", "create_ad"):
         if not get_settings().series_enabled:
-            return "AI-сериал выключен: в .env не указан FAL_KEY."
+            return "AI-студия выключена: в .env не указан FAL_KEY."
         product = await _product(session, args["product_id"])
         if product is None:
             return "Товар не найден или у него нет артикула WB."
-        post = await _new_post(session, kind="episode", product_id=product.id, topic=args["wish"])
-        return (f"Студия пишет серию #{post.id} с «{product.name}»; сценарий придёт владельцу на одобрение "
-                "через 1–3 минуты.")
+        kind = "ad" if name == "create_ad" else "episode"
+        post = await _new_post(session, kind=kind, product_id=product.id, topic=args["wish"])
+        what = f"рекламный ролик #{post.id}" if kind == "ad" else f"серию #{post.id}"
+        return f"Студия готовит {what} с «{product.name}»; сценарий придёт владельцу на одобрение через 1–3 минуты."
 
     if name in ("create_post", "create_story", "create_reel"):
         product = await _product(session, args["product_id"])

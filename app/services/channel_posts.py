@@ -27,7 +27,7 @@ from app.instagram import api as instagram
 from app.models import ChannelPost, StudioJob
 from app.services.broadcasts import format_local, utcnow
 from app.services.reel_video import ReelError, parse_reel, reel_video
-from app.services import fal, jobs, keyframes, music, studio
+from app.services import fal, jobs, keyframes, music, studio, wb_keyframes
 from app.services.series_video import (
     PORTRAIT_PRICE, EpisodeError, add_spend, delete_episode_files, delete_parts, draw_keyframes, episode_path,
     frame_keys, frame_path, render_episode,
@@ -88,10 +88,11 @@ def admin_keyboard(post: ChannelPost) -> InlineKeyboardMarkup:
             text=f"🕙 Запланировать на {format_local(post.planned_at, '%d.%m в %H:%M')}",
             callback_data=f"post:schedule:{post.id}",
         )])
-    # Серии можно написать другой сюжет (новый сценарий придёт на одобрение); рекламный ролик — только удалить
+    # Серии и ролику студии можно написать другой сюжет (новый сценарий придёт на одобрение); старый разовый
+    # рекламный ролик без сценария — только удалить
     second = [InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}")]
-    if post.kind != "ad":
-        rewrite = "🔄 Другой сюжет" if post.kind == "episode" else "🔄 Переписать"
+    if post.kind != "ad" or post.script:
+        rewrite = "🔄 Другой сюжет" if post.kind in studio.STUDIO_KINDS else "🔄 Переписать"
         second.insert(0, InlineKeyboardButton(text=rewrite, callback_data=f"post:rewrite:{post.id}"))
     rows += [
         [InlineKeyboardButton(text="📢 Опубликовать сейчас", callback_data=f"post:publish:{post.id}")],
@@ -420,7 +421,7 @@ async def recover_interrupted(bot: Bot) -> None:
         # Серии «в работе», у которых нет задачи в очереди (их начали до появления очереди задач)
         active = select(StudioJob.post_id).where(StudioJob.status.in_(("queued", "running")))
         posts = list(await session.scalars(
-            select(ChannelPost).where(ChannelPost.kind == "episode",
+            select(ChannelPost).where(ChannelPost.kind.in_(studio.STUDIO_KINDS),
                                       ChannelPost.status.in_(("generating", "keyframes", "shooting")),
                                       ChannelPost.id.not_in(active))
         ))
@@ -451,8 +452,8 @@ async def generate(bot: Bot, post_id: int, autopublish: bool = False, request: s
         kind, status = (await session.execute(
             select(ChannelPost.kind, ChannelPost.status).where(ChannelPost.id == post_id)
         )).one_or_none() or (None, None)
-    if kind == "episode":
-        # Серия: сценарий → одобрение админа → съёмка (платно) → черновик → публикация. Это долгая и платная работа —
+    if kind in studio.STUDIO_KINDS:
+        # Серия или рекламный ролик: сценарий → одобрение админа → съёмка (платно) → черновик → публикация. Это долгая и платная работа —
         # она идёт через надёжную очередь задач (её выполняет бот, app/services/jobs.py)
         async with SessionLocal() as session:
             kind = {"shooting": "shoot", "keyframes": "frames"}.get(status, "script")
@@ -511,7 +512,7 @@ def start_generation(post_id: int, autopublish: bool = False, request: str = "")
 async def restart_episode_script(session: AsyncSession, post: ChannelPost, request: str = "") -> bool:
     """Агенты пишут серии другой сюжет (request пуст) или правят сценарий по просьбе владельца. Бесплатно:
     новый сценарий придёт на одобрение. False — серию сейчас нельзя переписать."""
-    if post.kind != "episode" or post.status not in studio.EDITABLE or (request and not post.script):
+    if post.kind not in studio.STUDIO_KINDS or post.status not in studio.EDITABLE or (request and not post.script):
         return False
     post.status = "generating"
     await session.commit()
@@ -523,7 +524,7 @@ async def start_shooting(session: AsyncSession, post_id: int) -> tuple[ChannelPo
     """«Снимать» (или досъёмка после сбоя): если не все кадры раскадровки одобрены — рисуем кадры (frames),
     иначе оживляем их (shoot). Возвращает серию и шаг; серия None — она уже в работе или снимать нечего."""
     post = await session.get(ChannelPost, post_id)
-    if post is None or post.kind != "episode" or not post.script:
+    if post is None or post.kind not in studio.STUDIO_KINDS or not post.script:
         return None, ""
     script, keys, drawn, _ = await storyboard(session, post)
     if keyframes.all_approved(script, keys, drawn):
@@ -549,8 +550,10 @@ async def step_cost(session: AsyncSession, post: ChannelPost, kind: str) -> floa
     """Сколько стоит шаг: раскадровка — кадры, которых нет, и портреты; оживление — видео (и музыка, если заказана)."""
     script, keys, drawn, _ = await storyboard(session, post)
     if kind == "frames":
-        return studio.keyframes_cost(len([k for k in keys if k not in drawn]),
-                                     len(await studio.missing_portraits(session, script)))
+        # Кадры из фото WB бесплатные — считаем только те, что рисует модель
+        to_draw = [k for k, scene in zip(keys, script.get("scenes") or [])
+                   if k not in drawn and wb_keyframes.keyframe_source(scene, script) == "generated"]
+        return studio.keyframes_cost(len(to_draw), len(await studio.missing_portraits(session, script)))
     cost = studio.estimate_cost(script)
     return cost["video"] + cost["music"]
 
