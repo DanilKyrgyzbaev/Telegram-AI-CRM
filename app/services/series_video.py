@@ -28,7 +28,7 @@ from typing import Any, Awaitable, Callable
 from app.ai import qc
 from app.config import get_settings
 from app.models import ChannelPost
-from app.services import fal, music, quality, wb_keyframes
+from app.services import assembly, fal, music, quality, wb_keyframes
 from app.services.reel_video import END_SECONDS, FPS, HEIGHT, WIDTH, ReelError, _end_card, _render_lock
 from app.services.wb_images import product_photo, product_photos
 
@@ -439,13 +439,50 @@ ENCODE = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "y
 SCALE = f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT},setsar=1,fps={FPS}"
 
 
-def _ffmpeg_steps(folder: Path, clips: list[Path], output: Path) -> list[list[str]]:
-    """Команды ffmpeg по шагам: каждая сцена и карточка кодируются отдельно (на сервере 1 ГБ памяти —
-    одновременная обработка всех роликов в 1080×1920 съедает её целиком), затем склейка без перекодирования."""
+def _segment_step(folder: Path, i: int, clip: Path, duration: float, segment: assembly.Segment | None,
+                  static: Path | None, title: Path | None) -> list[str]:
+    """Команда ffmpeg для одной сцены: масштаб, затемнения на стыках, текст поверх (PNG) и плавный звук."""
+    fades, audio = [], "[0:a]aresample=48000"
+    if segment is not None and duration > 4 * assembly.FADE:
+        if segment.fade_in:
+            fades.append(f"fade=t=in:st=0:d={assembly.FADE}")
+            audio += f",afade=t=in:st=0:d={assembly.AUDIO_FADE}"
+        if segment.fade_out:
+            fades.append(f"fade=t=out:st={duration - assembly.FADE:.3f}:d={assembly.FADE}")
+            audio += f",afade=t=out:st={duration - assembly.AUDIO_FADE:.3f}:d={assembly.AUDIO_FADE}"
+    inputs, graph, last = ["-i", str(clip)], [f"[0:v]{SCALE}[base]"], "base"
+    for n, (png, enable) in enumerate(((static, ""), (title, f":enable='lt(t,{assembly.TITLE_SECONDS})'")), 1):
+        if png is None:
+            continue
+        inputs += ["-i", str(png)]
+        graph.append(f"[{last}][{len(inputs) // 2 - 1}:v]overlay=0:0{enable}[v{n}]")
+        last = f"v{n}"
+    # Затемнение — после текста: на стыке уходит весь кадр вместе с субтитрами
+    graph.append(f"[{last}]{','.join([*fades, 'format=yuv420p'])}[vout]")
+    graph.append(f"{audio}[aout]")
+    return ["ffmpeg", "-y", "-loglevel", "error", *inputs, "-filter_complex", ";".join(graph),
+            "-map", "[vout]", "-map", "[aout]", "-t", f"{duration:.3f}", *ENCODE, str(folder / f"seg{i}.mp4")]
+
+
+def _ffmpeg_steps(folder: Path, clips: list[Path], output: Path, durations: list[float] | None = None,
+                  segments: list[assembly.Segment] | None = None) -> list[list[str]]:
+    """Команды ffmpeg по шагам: каждая сцена (с текстом поверх) и карточка кодируются отдельно (на сервере 1 ГБ
+    памяти — одновременная обработка всех роликов в 1080×1920 съедает её целиком), затем склейка без перекодирования.
+    Тексты (субтитры, титр, плашка) — PNG от assembly, их файлы пишутся в папку серии."""
     base = ["ffmpeg", "-y", "-loglevel", "error"]
     steps = []
     for i, clip in enumerate(clips):
-        steps.append(base + ["-i", str(clip), "-vf", f"{SCALE},format=yuv420p", *ENCODE, str(folder / f"seg{i}.mp4")])
+        segment = segments[i] if segments and i < len(segments) else None
+        static = title = None
+        if segment is not None:
+            if png := assembly.static_overlay(segment):
+                static = folder / f"seg{i}-text.png"
+                static.write_bytes(png)
+            if png := assembly.title_overlay(segment):
+                title = folder / f"seg{i}-title.png"
+                title.write_bytes(png)
+        duration = durations[i] if durations and i < len(durations) and durations[i] > 0 else 8.0
+        steps.append(_segment_step(folder, i, clip, duration, segment, static, title))
     steps.append(base + [
         "-loop", "1", "-t", str(END_SECONDS), "-i", str(folder / "end.jpg"),
         # Беззвучная дорожка под финальную карточку
@@ -615,7 +652,9 @@ async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[s
         _end_card(photos[0], product.name, product.price, product.wb_article,
                   offer=str(script.get("offer") or "")[:60]).save(folder / "end.jpg", quality=92)
         partial = output.with_name(f"{output.name}.{os.getpid()}.part")
-        for step in _ffmpeg_steps(folder, clip_paths, partial):
+        # Монтаж: субтитры, титр, плашки и мягкие стыки ставит код (assembly), длина сцен — по самим роликам
+        durations = [await music.media_duration(p) for p in clip_paths]
+        for step in _ffmpeg_steps(folder, clip_paths, partial, durations, assembly.plan(script)):
             process = await asyncio.create_subprocess_exec(
                 *step, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
             )

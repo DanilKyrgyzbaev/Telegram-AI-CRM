@@ -68,7 +68,7 @@ BIBLE_PROMPT_LIMIT = 6000
 SCENE_FIELDS = ("recipe", "line", "speaker", "characters", "action", "place", "location", "shot", "camera", "lighting",
                 "sound", "duration")
 EPISODE_FIELDS = ("title", "logline", "caption", "outfit", "wearer", "summary", "look", "costumes", "avoid",
-                  "quality")
+                  "quality", "subtitles")
 # В этих статусах сценарий ещё можно менять: после правки серию надо снять заново (снятые сцены не пропадут)
 EDITABLE = ("script_ready", "storyboard", "draft", "failed")
 
@@ -523,6 +523,9 @@ def _value(field: str, value: str, known: set[str]) -> Any:
         if not value.isdigit() or int(value) not in DURATIONS:
             raise ValueError("длительность сцены — 4, 6 или 8 секунд")
         return int(value)
+    if field == "subtitles":
+        # Субтитры реплик при монтаже (app/services/assembly.py): да / нет
+        return value.lower() not in ("0", "false", "нет", "off", "выкл", "без")
     if field == "quality":
         mode = quality.parse(value) or (value if value in quality.IDS else None)
         if mode is None:
@@ -606,7 +609,8 @@ async def apply_edits(session: AsyncSession, post: ChannelPost, edits: list[tupl
         except ValueError as e:
             errors.append(f"{where}, «{field}»: {e}")
             continue
-        if parsed == target.get(field):
+        # Субтитры по умолчанию включены: «нет поля» и «да» — одно и то же, сохранение формы ничего не меняет
+        if parsed == target.get(field, True if field == "subtitles" else None):
             continue
         target[field], changed = parsed, True
         if scene_no and field == "speaker" and parsed not in target["characters"]:
