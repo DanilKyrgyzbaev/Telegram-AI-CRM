@@ -200,3 +200,18 @@ async def music_upload(message: Message, session: AsyncSession) -> None:
         f"🎵 Трек #{track.id} «{track.title}» ({track.duration:.0f} с) в библиотеке студии — режиссёр сможет выбрать его.\n"
         f"Поставить в серию: «поставь трек {track.id} в серию N». Настроение можно указать в подписи: «Название | настроение»."
     )
+
+
+@router.message(F.photo, F.caption.regexp(r"(?i)^\s*(актёр|актер|портрет)\s+\S"))
+async def portrait_upload(message: Message, session: AsyncSession) -> None:
+    # Фото с подписью «актёр liza» или «портрет Лиза» — новый портрет актёра студии
+    key = message.caption.split(maxsplit=1)[1].strip()
+    actor = await studio.find_actor(session, key)
+    if actor is None:
+        await message.answer(f"Актёра «{key}» нет. Посмотрите список: напишите «покажи актёров».")
+        return
+    data = await message.bot.download(message.photo[-1])
+    if error := await studio.save_portrait(session, actor, data.read()):
+        await message.answer(f"Портрет не сохранён: {error}")
+        return
+    await message.answer(f"🖼 Новый портрет {actor.name} сохранён — по нему будут рисоваться все следующие кадры с ним.")

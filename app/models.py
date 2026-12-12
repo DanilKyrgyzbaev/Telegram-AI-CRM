@@ -251,6 +251,19 @@ class StudioTrack(Base):
         return self.title
 
 
+class StudioMessage(Base):
+    """Реплика переписки владельца с AI-помощником (студией) — общая для Telegram-бота и чата в админке."""
+
+    __tablename__ = "studio_messages"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    role: Mapped[str] = mapped_column(String(12))  # user — владелец, assistant — помощник
+    text: Mapped[str] = mapped_column(Text)
+    # Откуда написал владелец: telegram или admin
+    source: Mapped[str] = mapped_column(String(12), default="telegram", server_default="telegram")
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
 class AppSetting(Base):
     """Значения, которые приложение меняет само (например, обновлённый токен Instagram)."""
 

@@ -21,5 +21,5 @@ CLIENT_PREFIX = "как клиент"
 )
 async def owner_message(message: Message, session: AsyncSession) -> None:
     await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
-    answer = await owner.reply(session, message.bot, message.from_user.id, message.text)
+    answer = await owner.reply(session, message.bot, message.text, source="telegram")
     await message.answer(answer)
