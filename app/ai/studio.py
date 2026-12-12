@@ -27,7 +27,7 @@ from app.config import get_settings
 from app.models import ChannelPost, StudioActor
 from app.services import music, quality, shot_recipes, studio
 from app.services.music import MUSIC_PRICE
-from app.services.studio import DURATIONS, FRAME_PRICE, MAX_SCENES, MIN_SCENES, SHOTS, VIDEO_PRICE_SEC
+from app.services.studio import DURATIONS, MIN_SCENES, SHOTS, VIDEO_PRICE_SEC
 
 logger = logging.getLogger(__name__)
 

@@ -26,12 +26,13 @@ from app.models import AppSetting, ChannelPost, StudioActor, StudioTrack
 from app.services import fal, music, quality, shot_recipes, storyboard, wb_keyframes
 from app.services.shot_recipes import DURATIONS, SHOTS
 from app.services.broadcasts import utcnow
-from app.services.series_video import FRAME_PRICE, PORTRAIT_PRICE, VIDEO_PRICE_SEC, CastMember, episode_path
+from app.services.series_video import PORTRAIT_PRICE, VIDEO_PRICE_SEC, CastMember, episode_path
 
 logger = logging.getLogger(__name__)
 
 # Длительности сцены, которые умеет Veo, и сколько сцен в серии
-MIN_SCENES, MAX_SCENES = 3, 5
+# Сцен в ролике не меньше этого; больше — по режиму качества (app/services/quality.py)
+MIN_SCENES = 3
 # Что делает студия: серии сериала и рекламные ролики товара — один конвейер (сценарий → раскадровка → видео)
 STUDIO_KINDS = ("episode", "ad")
 SHOT_LABELS = {"wide": "общий план", "medium": "средний план", "close_up": "крупный план",

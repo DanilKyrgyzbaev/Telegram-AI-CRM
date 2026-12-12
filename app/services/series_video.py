@@ -35,9 +35,8 @@ from app.services.wb_images import product_photo, product_photos
 logger = logging.getLogger(__name__)
 
 VIDEO_MODEL = "fal-ai/veo3.1/fast/image-to-video"
-# Цены fal.ai в долларах. Кадр — по умолчанию (Nano Banana Pro; цена модели режима — quality.frame_price),
-# портрет — по нему же; секунда видео — Veo 3.1 Fast со звуком, 720p
-FRAME_PRICE = 0.15
+# Цены fal.ai в долларах: секунда видео — Veo 3.1 Fast со звуком, 720p; портрет — по Nano Banana Pro.
+# Цена кадра зависит от модели режима качества — quality.frame_price
 VIDEO_PRICE_SEC = 0.15
 PORTRAIT_PRICE = 0.15
 # Сколько фото товара показать модели: с разных ракурсов она точнее повторяет вещь
