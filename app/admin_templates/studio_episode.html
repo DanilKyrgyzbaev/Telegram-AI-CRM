@@ -15,10 +15,19 @@
           </div>
           <span class="badge {{ badges.get(post.status, '') }} fs-5">{{ status_labels.get(post.status, post.status) }}</span>
         </div>
-        {% if post.status == "generating" %}
-          <div class="alert alert-info mt-3 mb-0">✍️ Агенты пишут сценарий… Страница обновится сама.</div>
-        {% elif post.status == "shooting" %}
-          <div class="alert alert-info mt-3 mb-0">🎬 Идёт съёмка (3–8 минут)… Страница обновится сама.</div>
+        {% if post.status in ("generating", "shooting") %}
+          <div class="alert alert-info mt-3 mb-0">
+            {% if job and job.status == "queued" and job.error %}
+              ⏳ Временный сбой: {{ job.error }}. Повтор в {{ local(job.run_after) }} (попытка {{ job.attempts + 1 }} из {{ job.max_attempts }}) — готовое не переделывается.
+            {% elif job and job.status == "running" %}
+              {{ "✍️" if job.kind == "script" else "🎬" }} {{ stage_labels.get(job.stage, "работаем") | capitalize }}… (попытка {{ job.attempts }} из {{ job.max_attempts }})
+            {% elif job and job.status == "queued" %}
+              🕐 В очереди — начнём через несколько секунд.
+            {% else %}
+              {{ "✍️ Агенты пишут сценарий…" if post.status == "generating" else "🎬 Идёт съёмка (3–8 минут)…" }}
+            {% endif %}
+            Страница обновится сама.
+          </div>
         {% elif post.status == "failed" and post.error %}
           <div class="alert alert-danger mt-3 mb-0">⚠️ {{ post.error }}{% if scenes %} — снятые сцены сохранены, «Снимать» доплатит только за недостающие.{% endif %}</div>
         {% endif %}

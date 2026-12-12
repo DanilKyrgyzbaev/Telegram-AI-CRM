@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.series import parse_script
 from app.ai.tooling import tool
 from app.models import ChannelPost, StudioActor
-from app.services import fal, music, studio
+from app.services import fal, jobs, music, studio
 from app.services.channel_posts import STATUS_LABELS, restart_episode_script, start_shooting
 from app.services.studio import PORTRAIT_PRICE
 
@@ -89,6 +89,9 @@ async def run_studio_tool(name: str, args: dict[str, Any], session: AsyncSession
             script = parse_script(p)
             score = (script.get("critic") or {}).get("score")
             cost = f", съёмка ~${await studio.shoot_cost(session, p):.2f}" if p.status == "script_ready" else ""
+            if job := await jobs.active_job(session, p.id):
+                cost += f", сейчас: {jobs.STAGE_LABELS.get(job.stage, 'в очереди')}"
+                cost += f" (повтор после сбоя: {job.error})" if job.status == "queued" and job.error else ""
             lines.append(f"#{p.id} серия {script.get('number', '?')} «{script.get('title', '—')}» — "
                          f"{STATUS_LABELS.get(p.status, p.status)}{f', оценка {score}/10' if score else ''}{cost}"
                          f"{f' (ошибка: {p.error})' if p.status == 'failed' and p.error else ''}")

@@ -38,7 +38,8 @@
             </a>
             {% if row.script.logline %}<div class="text-secondary small">{{ row.script.logline }}</div>{% endif %}
           </td>
-          <td><span class="badge {{ badges.get(row.post.status, '') }}">{{ status_labels.get(row.post.status, row.post.status) }}</span></td>
+          <td><span class="badge {{ badges.get(row.post.status, '') }}">{{ status_labels.get(row.post.status, row.post.status) }}</span>
+            {% if row.stage %}<div class="small text-secondary">⏳ {{ row.stage }}</div>{% endif %}</td>
           <td>{% if row.score %}{{ row.score }}/10{% else %}—{% endif %}</td>
           <td>{% if row.cost is not none %}{{ row.seconds }} с · ~${{ "%.2f"|format(row.cost) }}{% else %}—{% endif %}</td>
           <td class="small">{{ row.post.product.name if row.post.product else "—" }}</td>

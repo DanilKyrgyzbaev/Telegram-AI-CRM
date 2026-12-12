@@ -23,7 +23,7 @@ import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from app.ai import qc
 from app.config import get_settings
@@ -424,6 +424,9 @@ async def _add_music(script: dict[str, Any], video: Path) -> None:
 
 def _raise_first_error(post: ChannelPost, results: list[Any]) -> None:
     for result in results:
+        if isinstance(result, fal.FalError) and result.transient:
+            # Временный сбой fal — наверх как есть: очередь задач повторит съёмку позже (снятое сохранено)
+            raise result
         if isinstance(result, fal.FalError):
             logger.error("Episode %s scene failed: %s", post.id, result)
             raise EpisodeError(_friendly(result))
@@ -431,7 +434,12 @@ def _raise_first_error(post: ChannelPost, results: list[Any]) -> None:
             raise result
 
 
-async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[str, CastMember]) -> Path:
+async def _nothing(stage: str) -> None:
+    return None
+
+
+async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[str, CastMember],
+                         on_stage: Callable[[str], Awaitable[None]] = _nothing) -> Path:
     """Снимает серию по сценарию и заменяет ею готовое видео. EpisodeError — не получилось;
     снятые кадры и ролики остаются в папке серии для повторной попытки. Отчёт QC дописывается в script["qc"]
     (и при сбое — по уже снятым сценам)."""
@@ -452,11 +460,14 @@ async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[s
     frame_keys = [first_key] + [_frame_key(shoot, s, first_key) for s in scenes[1:]]
     frame_paths = [folder / f"frame-{k}.jpg" for k in frame_keys]
     clip_paths = [folder / f"clip-{_clip_key(shoot, s, k)}.mp4" for s, k in zip(scenes, frame_keys)]
+    await on_stage("frames")
     try:
         # Первый кадр задаёт образ серии — остальные рисуются с оглядкой на него
         first = await _frame(shoot, frame_paths[0], 1, scenes[0], None)
     except fal.FalError as e:
         logger.exception("Episode %s generation failed", post.id)
+        if e.transient:
+            raise
         raise EpisodeError(_friendly(e)) from e
     # return_exceptions: остальные кадры и ролики дорисуются и сохранятся, даже если один упал, — «Доснять»
     # не заплатит за них второй раз
@@ -465,6 +476,7 @@ async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[s
     ), return_exceptions=True)
     _raise_first_error(post, rest)
     frames = [first, *rest]
+    await on_stage("clips")
     clips = await asyncio.gather(
         *(_clip(shoot, p, i + 1, s, f) for i, (p, s, f) in enumerate(zip(clip_paths, scenes, frames))),
         return_exceptions=True,
@@ -472,6 +484,7 @@ async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[s
     _raise_first_error(post, clips)
 
     output = episode_path(post)
+    await on_stage("assembly")
     async with _render_lock:
         _end_card(photos[0], product.name, product.price, product.wb_article).save(folder / "end.jpg", quality=92)
         partial = output.with_name(f"{output.name}.{os.getpid()}.part")
