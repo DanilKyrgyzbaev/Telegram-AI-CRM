@@ -18,6 +18,7 @@ from app.services.studio import PORTRAIT_PRICE
 
 EPISODE_ID = {"type": "integer", "description": "Номер серии (#) из studio_board"}
 SLUG = {"type": "string", "description": "slug актёра латиницей (anya, max…)"}
+DOC = {"type": "string", "enum": ["bible", "style"], "description": "bible — библия сериала, style — стиль сериала"}
 
 STUDIO_TOOLS = [
     tool("studio_board", "Серии AI-сериала: номер, статус (сценарий ждёт одобрения, снимается, черновик, опубликована), "
@@ -31,7 +32,7 @@ STUDIO_TOOLS = [
     tool("edit_script", "Точная правка одного поля сценария без AI. scene ≥ 1 — поле сцены: line (реплика), speaker, "
          "characters (slug через запятую), action, place, location, shot (wide/medium/close_up/over_shoulder/insert), "
          "camera, lighting, sound, duration (4/6/8). scene = 0 — поле серии: title, logline, caption, outfit, wearer "
-         "(кто носит нашу вещь), summary. Описания для видео (action, place, location, camera, lighting, sound, outfit) "
+         "(кто носит нашу вещь), summary, look (образ серии), costumes (строки «slug: одежда»), avoid (пункты по строкам). Описания для видео (action, place, location, camera, lighting, sound, outfit) "
          "пиши по-английски.",
          {"post_id": EPISODE_ID, "scene": {"type": "integer"}, "field": {"type": "string"},
           "value": {"type": "string"}}),
@@ -49,10 +50,12 @@ STUDIO_TOOLS = [
     tool("redraw_portrait", f"Заново рисует портрет актёра (~${PORTRAIT_PRICE:.2f}). Только по прямой просьбе владельца. "
          "Лицо изменится во всех следующих сериях.",
          {"slug": SLUG, "hint": {"type": "string", "description": "Пожелание по-английски или пустая строка"}}),
-    tool("get_bible", "Библия сериала: суть, тон, сюжетные линии и что уже было.", {}),
-    tool("edit_bible", "Меняет библию сериала: append — дописать строки в конец, replace — заменить весь текст "
-         "(перед этим прочитай get_bible).",
-         {"mode": {"type": "string", "enum": ["append", "replace"]}, "text": {"type": "string"}}),
+    tool("get_bible", "Документ сериала: bible — библия для сценариста (суть, тон, сюжетные линии, что уже было); "
+         "style — стиль для арт-директора (оптика, свет, палитра, Do и Don't).",
+         {"doc": DOC}),
+    tool("edit_bible", "Меняет документ сериала (bible или style): append — дописать строки в конец, replace — "
+         "заменить весь текст (перед этим прочитай get_bible).",
+         {"doc": DOC, "mode": {"type": "string", "enum": ["append", "replace"]}, "text": {"type": "string"}}),
 ]
 STUDIO_TOOL_NAMES = {t["name"] for t in STUDIO_TOOLS}
 
@@ -120,16 +123,17 @@ async def run_studio_tool(name: str, args: dict[str, Any], session: AsyncSession
             return f"Портрет не нарисован: {e}"
         return f"Новый портрет {actor.name} готов — он будет во всех следующих сериях."
 
-    if name == "get_bible":
-        return await studio.get_bible(session)
-
-    if name == "edit_bible":
+    if name in ("get_bible", "edit_bible"):
+        get, save, title = ((studio.get_style, studio.set_style, "Стиль сериала") if args["doc"] == "style"
+                            else (studio.get_bible, studio.set_bible, "Библия сериала"))
+        if name == "get_bible":
+            return await get(session)
         text = args["text"].strip()
         if not text:
-            return "Пустой текст — библия не изменена."
+            return f"Пустой текст — {title.lower()} не изменён(а)."
         if args["mode"] == "append":
-            text = (await studio.get_bible(session)).rstrip() + "\n" + text
-        await studio.set_bible(session, text)
-        return "Библия сериала обновлена."
+            text = (await get(session)).rstrip() + "\n" + text
+        await save(session, text)
+        return f"{title} обновлён(а)."
 
     return f"Неизвестный инструмент {name}."

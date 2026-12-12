@@ -2,6 +2,7 @@
 
 import asyncio
 import html
+import json
 import logging
 import re
 
@@ -164,6 +165,9 @@ async def send_draft_to_admins(bot: Bot, post: ChannelPost) -> None:
         script = parse_script(post)
         title = (f"🎞 Серия {script.get('number', '?')} «{html.escape(script.get('title', ''))}» (#{post.id}) "
                  "для канала и Instagram. Посмотрите видео и решите")
+        if report := studio.qc_text(script):
+            # Сообщение с заголовком уходит без HTML-разметки — отчёт как есть
+            title = f"{report}\n\n{title}"
     elif post.kind == "reel":
         title = f"🎬 Черновик Reels #{post.id} для Instagram и канала (плашки и подпись можно поправить в админке)"
     else:
@@ -262,10 +266,13 @@ async def shoot_episode(bot: Bot, post_id: int) -> None:
             else:
                 logger.exception("Episode %s shooting crashed", post_id)
                 reason = f"непредвиденная ошибка ({type(e).__name__})"
+            # Отчёт QC по уже снятым сценам сохраняется
+            post.script = json.dumps(script, ensure_ascii=False)
             post.status, post.error = "failed", reason
             await session.commit()
             await _episode_failed(bot, post, reason)
             return
+        post.script = json.dumps(script, ensure_ascii=False)
         post.status, post.error = "draft", None
         await session.commit()
     await send_draft_to_admins(bot, post)

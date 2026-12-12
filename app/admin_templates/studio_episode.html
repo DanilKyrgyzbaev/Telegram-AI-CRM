@@ -47,6 +47,18 @@
         </div>
       </div>
 
+      <div class="card mb-3">
+        <div class="card-header"><h3 class="card-title">🎨 Арт-директор</h3></div>
+        <div class="card-body row g-2">
+          <div class="col-12"><label class="form-label">Образ серии (палитра, свет — по-английски)</label>
+            <input class="form-control" name="ep_look" value="{{ script.look or '' }}" {{ ro }}></div>
+          <div class="col-md-6"><label class="form-label">Костюмы остальных героев — «slug: одежда», по строке</label>
+            <textarea class="form-control" name="ep_costumes" rows="3" {{ ro }}>{{ costumes }}</textarea></div>
+          <div class="col-md-6"><label class="form-label">Избегать (по пункту в строке)</label>
+            <textarea class="form-control" name="ep_avoid" rows="3" {{ ro }}>{{ avoid }}</textarea></div>
+        </div>
+      </div>
+
       {% for s in scenes %}{% set n = loop.index %}
       <div class="card mb-3">
         <div class="card-header">
@@ -155,6 +167,25 @@
         {% if missing %}<div class="small mt-2">🖼 Портрет нарисуется перед съёмкой: {{ missing|map(attribute="name")|join(", ") }}</div>{% endif %}
       </div>
     </div>
+
+    {% if qc %}
+    <div class="card mb-3">
+      <div class="card-header"><h3 class="card-title">🔍 QC дублей</h3></div>
+      <div class="card-body">
+        {% for n, r in qc|dictsort %}
+          <div class="mb-2">
+            <div class="fw-bold">Сцена {{ n }}:
+              {% if not r.notes and not r.frame_redraws and not r.clip_retakes %}<span class="text-success">принята с первого раза</span>{% endif %}
+              {% if r.frame_redraws %}<span class="badge bg-yellow-lt">кадр перерисован</span>{% endif %}
+              {% if r.clip_retakes %}<span class="badge bg-orange-lt">ролик переснят</span>{% endif %}
+            </div>
+            {% for t in r.fixed %}<div class="small text-secondary">✔️ исправлено — {{ t }}</div>{% endfor %}
+            {% for t in r.notes %}<div class="small text-danger">⚠️ {{ t }}</div>{% endfor %}
+          </div>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
 
     <div class="card mb-3">
       <div class="card-header"><h3 class="card-title">🎯 Продюсер{% if critic.score %}: {{ critic.score }}/10{% endif %}</h3></div>

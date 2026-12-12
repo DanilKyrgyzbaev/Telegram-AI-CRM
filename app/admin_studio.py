@@ -23,7 +23,7 @@ from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import STATUS_LABELS, restart_episode_script, start_generation, start_shooting
 from app.services.series_video import delete_episode_files, episode_path
 
-TABS = {"episodes": "🎞 Серии", "cast": "🎭 Актёры", "bible": "📖 Библия сериала"}
+TABS = {"episodes": "🎞 Серии", "cast": "🎭 Актёры", "bible": "📖 Библия и стиль"}
 # Пока серия пишется или снимается, страница обновляется сама — видно, когда всё готово
 REFRESH_SECONDS = 10
 # Портрет, который загружает владелец, — не больше (в байтах)
@@ -86,6 +86,7 @@ class StudioView(BaseView):
                 template = "studio_cast.html"
             elif tab == "bible":
                 context["bible"] = await studio.get_bible(session)
+                context["style"] = await studio.get_style(session)
                 template = "studio_bible.html"
             else:
                 context.update(await self._episodes_context(session))
@@ -131,6 +132,9 @@ class StudioView(BaseView):
             "can_publish": post.status == "draft" and episode_path(post).exists(),
             "can_delete": post.status in ("draft", "failed", "script_ready"),
             "video": _video_url(post), "product": post.product,
+            "costumes": "\n".join(f"{slug}: {outfit}" for slug, outfit in (script.get("costumes") or {}).items()),
+            "avoid": "\n".join(script.get("avoid") or []),
+            "qc": {int(n): r for n, r in (script.get("qc") or {}).items()},
             "refresh": REFRESH_SECONDS if post.status in ("generating", "shooting") else 0,
         }
 
@@ -147,12 +151,15 @@ class StudioView(BaseView):
             return await self._episode_action(session, post, action, form)
         if tab == "cast":
             return await self._cast_action(session, action, form)
-        if tab == "bible" and action == "save":
-            text = str(form.get("bible", "")).strip()
+        if tab == "bible" and action in ("save", "save_style"):
+            text = str(form.get("text", "")).strip()
             if not text:
-                return _url("bible", err="Библия не может быть пустой")
-            await studio.set_bible(session, text)
-            return _url("bible", msg="Библия сериала сохранена")
+                return _url("bible", err="Текст не может быть пустым")
+            if action == "save":
+                await studio.set_bible(session, text)
+                return _url("bible", msg="Библия сериала сохранена")
+            await studio.set_style(session, text)
+            return _url("bible", msg="Стиль сериала сохранён — арт-директор применит его к следующим сценариям")
         return _url(tab if tab in TABS else "episodes")
 
     async def _new_episode(self, session: AsyncSession, form: FormData) -> str:

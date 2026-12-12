@@ -25,15 +25,10 @@ from app.config import get_settings
 from app.models import AppSetting, ChannelPost, StudioActor
 from app.services import fal
 from app.services.broadcasts import utcnow
-from app.services.series_video import CastMember, episode_path
+from app.services.series_video import FRAME_PRICE, PORTRAIT_PRICE, VIDEO_PRICE_SEC, CastMember, episode_path
 
 logger = logging.getLogger(__name__)
 
-# Цены fal.ai в долларах. Кадр и портрет — по самой дорогой модели кадров (Nano Banana Pro), с запасом;
-# секунда видео — Veo 3.1 Fast со звуком, 720p
-FRAME_PRICE = 0.15
-VIDEO_PRICE_SEC = 0.15
-PORTRAIT_PRICE = 0.15
 # Длительности сцены, которые умеет Veo, и сколько сцен в серии
 DURATIONS = (4, 6, 8)
 MIN_SCENES, MAX_SCENES = 3, 5
@@ -53,13 +48,24 @@ DEFAULT_BIBLE = f"""Сериал «{SERIES_TITLE}» — короткие сер�
 Что уже было:"""
 # Сколько советов продюсера показать владельцу под сценарием
 TIPS_SHOWN = 2
+# Стиль сериала — документ арт-директора: из него он делает образ каждой серии и список «избегать»
+STYLE_KEY = "studio_style"
+DEFAULT_STYLE = """Реализм, как кадры современного короткого сериала: объектив 35 мм, мягкая глубина резкости,
+естественная кожа без глянца и ретуши, лёгкое зерно.
+Палитра: тёплые нейтральные тона города — беж, серый, мягкий белый, тёплое дерево; ярким пятном в кадре
+остаётся наша вещь.
+Свет: естественный и мягкий; утро — свет из окна, вечер — тёплые городские огни. Без резкого студийного света.
+Герои выглядят как обычные молодые люди большого города, одеты просто и аккуратно.
+Do: чистая композиция, вещь видна целиком хотя бы в одном кадре, лица героев как на портретах.
+Don't: текст, надписи и логотипы в кадре, водяные знаки, чужие бренды, глянцевая «рекламная» картинка,
+мультяшность, лишние люди на переднем плане, искажённые руки и лица."""
 # Библия растёт с каждой опубликованной серией; сценаристу хватает последних строк
 BIBLE_PROMPT_LIMIT = 6000
 
 # Какие поля сценария можно править руками (владелец в боте, позже — в админке)
 SCENE_FIELDS = ("line", "speaker", "characters", "action", "place", "location", "shot", "camera", "lighting",
                 "sound", "duration")
-EPISODE_FIELDS = ("title", "logline", "caption", "outfit", "wearer", "summary")
+EPISODE_FIELDS = ("title", "logline", "caption", "outfit", "wearer", "summary", "look", "costumes", "avoid")
 # В этих статусах сценарий ещё можно менять: после правки серию надо снять заново (снятые сцены не пропадут)
 EDITABLE = ("script_ready", "draft", "failed")
 
@@ -221,18 +227,34 @@ def cast_text(actors: list[StudioActor]) -> str:
 # ── Библия сериала ──────────────────────────────────────────────────────────
 
 
-async def get_bible(session: AsyncSession) -> str:
-    stored = await session.get(AppSetting, BIBLE_KEY)
-    return stored.value if stored else DEFAULT_BIBLE
+async def _get_doc(session: AsyncSession, key: str, default: str) -> str:
+    stored = await session.get(AppSetting, key)
+    return stored.value if stored else default
 
 
-async def set_bible(session: AsyncSession, text: str) -> None:
-    stored = await session.get(AppSetting, BIBLE_KEY)
+async def _set_doc(session: AsyncSession, key: str, text: str) -> None:
+    stored = await session.get(AppSetting, key)
     if stored is None:
-        session.add(AppSetting(key=BIBLE_KEY, value=text))
+        session.add(AppSetting(key=key, value=text))
     else:
         stored.value = text
     await session.commit()
+
+
+async def get_bible(session: AsyncSession) -> str:
+    return await _get_doc(session, BIBLE_KEY, DEFAULT_BIBLE)
+
+
+async def set_bible(session: AsyncSession, text: str) -> None:
+    await _set_doc(session, BIBLE_KEY, text)
+
+
+async def get_style(session: AsyncSession) -> str:
+    return await _get_doc(session, STYLE_KEY, DEFAULT_STYLE)
+
+
+async def set_style(session: AsyncSession, text: str) -> None:
+    await _set_doc(session, STYLE_KEY, text)
 
 
 def bible_for_prompt(bible: str) -> str:
@@ -374,6 +396,8 @@ async def script_text(session: AsyncSession, post: ChannelPost) -> str:
     lines.append("")
     if post.product:
         lines.append(f"👗 {names.get(script.get('wearer', ''), script.get('wearer', ''))} в «{post.product.name}»")
+    if script.get("look"):
+        lines.append(f"🎨 Образ серии: {script['look']}")
     missing = await missing_portraits(session, script)
     cost = estimate_cost(script, len(missing))
     portraits = f" + портреты {cost['portraits']:.2f}" if missing else ""
@@ -387,6 +411,23 @@ async def script_text(session: AsyncSession, post: ChannelPost) -> str:
     # Советы продюсера, с которыми можно снимать, — владелец может попросить переписать с их учётом
     if tips := [i["text"] for i in critic.get("issues") or [] if not i.get("blocking")][:TIPS_SHOWN]:
         lines.append("💡 Советы продюсера:\n" + "\n".join(f"• {t}" for t in tips))
+    return "\n".join(lines)
+
+
+def qc_text(script: dict[str, Any]) -> str:
+    """Отчёт QC о снятой серии для владельца; пусто — серия ещё не снималась."""
+    report = script.get("qc") or {}
+    if not report:
+        return ""
+    redraws = sum(r.get("frame_redraws", 0) for r in report.values())
+    retakes = sum(r.get("clip_retakes", 0) for r in report.values())
+    lines = ["🔍 QC: " + (", ".join(filter(None, [
+        f"перерисовано кадров: {redraws}" if redraws else "",
+        f"переснято роликов: {retakes}" if retakes else "",
+    ])) or "все кадры и ролики приняты с первого раза")]
+    for n in sorted(report, key=int):
+        if notes := report[n].get("notes"):
+            lines.append(f"⚠️ Сцена {n}: " + "; ".join(notes))
     return "\n".join(lines)
 
 
@@ -419,7 +460,21 @@ def _value(field: str, value: str, known: set[str]) -> Any:
         if unknown or not 1 <= len(slugs) <= 2:
             raise ValueError("в кадре 1–2 героя из актёров, через запятую: " + ", ".join(sorted(known)))
         return slugs
-    if not value and field not in ("sound", "logline"):
+    if field == "avoid":
+        # По одному пункту в строке
+        return [line.strip(" -•") for line in value.splitlines() if line.strip(" -•")]
+    if field == "costumes":
+        # «slug: во что одет» — по герою в строке
+        costumes = {}
+        for line in value.splitlines():
+            slug, _, outfit = line.partition(":")
+            if not outfit.strip():
+                continue
+            if slug.strip().lower() not in known:
+                raise ValueError(f"героя «{slug.strip()}» нет среди актёров; формат строки — «slug: одежда»")
+            costumes[slug.strip().lower()] = outfit.strip()
+        return costumes
+    if not value and field not in ("sound", "logline", "look"):
         raise ValueError("пустое значение")
     if field == "line" and len(value) > LINE_LIMIT:
         raise ValueError(f"реплика длиннее {LINE_LIMIT} символов")

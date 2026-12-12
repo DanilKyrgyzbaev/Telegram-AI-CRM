@@ -2,8 +2,12 @@
 
 1. Шоураннер — сюжет и реплики: продолжает библию сериала и прошлые серии, решает, кто носит нашу вещь.
 2. Кастинг — если шоураннеру нужен новый герой: внешность, характер и голос; актёр сохраняется в базе навсегда.
-3. Режиссёр-оператор — как снимать каждую сцену: план, камера, свет, место, длительность 4/6/8 с.
-4. Продюсер — строгая оценка до съёмки; замечания возвращаются шоураннеру или режиссёру (до MAX_ROUNDS кругов).
+3. Арт-директор — визуал серии по стилю сериала: образ (палитра, свет), одежда каждого героя на всю серию,
+   список «избегать» для генераторов — чтобы картинка и вещь не менялись от кадра к кадру.
+4. Режиссёр-оператор — как снимать каждую сцену: план, камера, свет, место, длительность 4/6/8 с.
+5. Продюсер — строгая оценка до съёмки; замечания возвращаются шоураннеру, арт-директору или режиссёру
+   (до MAX_ROUNDS кругов).
+Готовые кадры и ролики проверяет QC (app/ai/qc.py) — уже во время съёмки.
 Длину и цену проверяет код (app/services/studio.py), а не AI: в бюджет серия укладывается всегда.
 """
 
@@ -120,6 +124,35 @@ CASTING_SCHEMA = {
     "additionalProperties": False,
 }
 
+GARMENT = "the garment from the product photos"
+ART_PROMPT = f"""Ты — арт-директор реалистичного сериала «{SERIES_TITLE}». По стилю сериала и сценарию серии зафиксируй
+визуал серии, чтобы он не менялся от кадра к кадру:
+- look — образ серии по-английски, 1–2 фразы: палитра, контраст, настроение света — в рамках стиля сериала.
+- outfit — во что одет герой, который носит нашу вещь (wearer), по-английски. Нашу вещь называй только
+  «{GARMENT}»: НЕ пиши её цвет, ткань и фасон — их возьмут с фото. Остальное — простые нейтральные вещи,
+  которые не спорят с нашей вещью и не закрывают её (никакого длинного пальто поверх брюк и т. п.).
+- costumes — во что одеты остальные герои серии (по slug), по-английски; одинаково во всех сценах серии,
+  без логотипов и чужих брендов, без вещей, похожих на нашу.
+- avoid — 4–8 коротких пунктов по-английски: чего генераторы не должны делать в этой серии — из Don't стиля
+  и риски именно этой серии (например, «coat covering the trousers», «readable text on signs»).
+Внешность героев не придумывай — она в описаниях актёров; ты отвечаешь за одежду, цвет, свет и запреты."""
+ART_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "look": {"type": "string"},
+        "outfit": {"type": "string"},
+        "costumes": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"slug": {"type": "string"}, "outfit": {"type": "string"}},
+            "required": ["slug", "outfit"],
+            "additionalProperties": False,
+        }},
+        "avoid": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["look", "outfit", "costumes", "avoid"],
+    "additionalProperties": False,
+}
+
 DIRECTOR_PROMPT = f"""Ты — режиссёр и оператор реалистичного вертикального сериала (9:16) для Reels.
 Сюжет и реплики не меняй — реши, как снять каждую сцену сценария (в том же порядке, столько же сцен):
 - shot — план: {", ".join(SHOTS)}. Чередуй планы; первая сцена — самый цепляющий кадр.
@@ -162,8 +195,8 @@ Reels, где решают первые 2 секунды. Критерии:
 - правила видеомодели соблюдены:
 {FILTER_RULES}
 score — от 1 до 10. verdict approve — если {APPROVE_SCORE}+ и нет блокирующих проблем, иначе revise.
-issues — что исправить: target story (сюжет, реплики, герои — шоураннеру) или direction (планы, камера, свет,
-длительность — режиссёру); blocking — с этим нельзя снимать. Замечания автоматической проверки (если есть)
+issues — что исправить: target story (сюжет, реплики, герои — шоураннеру), art (одежда, цвет, образ серии —
+арт-директору) или direction (планы, камера, свет, длительность — режиссёру); blocking — с этим нельзя снимать. Замечания автоматической проверки (если есть)
 всегда блокирующие. strengths — что удалось, одной фразой. Пиши по-русски."""
 VERDICT_SCHEMA = {
     "type": "object",
@@ -173,7 +206,7 @@ VERDICT_SCHEMA = {
         "strengths": {"type": "string"},
         "issues": {"type": "array", "items": {
             "type": "object",
-            "properties": {"target": {"type": "string", "enum": ["story", "direction"]}, "text": {"type": "string"},
+            "properties": {"target": {"type": "string", "enum": ["story", "art", "direction"]}, "text": {"type": "string"},
                            "blocking": {"type": "boolean"}},
             "required": ["target", "text", "blocking"],
             "additionalProperties": False,
@@ -288,24 +321,47 @@ async def _casting(session: AsyncSession, story: dict[str, Any], cast: list[Stud
     await session.commit()
 
 
-async def _director(story: dict[str, Any], cast: list[StudioActor], notes: str) -> dict[str, Any] | None:
+async def _art_director(style: str, story: dict[str, Any], cast: list[StudioActor], product: str,
+                       notes: str) -> dict[str, Any] | None:
+    looks = {a.slug: {"name": a.name, "appearance": a.appearance} for a in cast}
+    prompt = (f"Стиль сериала:\n{style}\n\nНаша вещь: {product}\n\nСценарий:\n{_dump(story)}\n\n"
+              f"Актёры:\n{_dump(looks)}")
+    if notes:
+        prompt += f"\n\nПродюсер просит исправить:\n{notes}"
+    return await _ask("art_director", ART_PROMPT, prompt, ART_SCHEMA, max_tokens=4096)
+
+
+async def _director(story: dict[str, Any], cast: list[StudioActor], art: dict[str, Any] | None,
+                    notes: str) -> dict[str, Any] | None:
     settings = get_settings()
     looks = {a.slug: {"name": a.name, "appearance": a.appearance} for a in cast}
     prompt = f"Сценарий:\n{_dump(story)}\n\nАктёры:\n{_dump(looks)}"
+    if art:
+        prompt += f"\n\nОбраз серии от арт-директора (свет и цвет держи в нём): {art['look']}"
     if notes:
         prompt += f"\n\nПродюсер просит исправить в съёмке:\n{notes}"
     system = DIRECTOR_PROMPT.format(budget=f"{settings.studio_budget_usd:.2f}", seconds=settings.studio_max_seconds)
     return await _ask("director", system, prompt, DIRECTION_SCHEMA, max_tokens=4096)
 
 
-def _merge(story: dict[str, Any], direction: dict[str, Any] | None) -> dict[str, Any]:
-    """Сценарий шоураннера + решения режиссёра по каждой сцене. Если режиссёр не ответил — снимаем средним планом."""
+def _merge(story: dict[str, Any], art: dict[str, Any] | None, direction: dict[str, Any] | None) -> dict[str, Any]:
+    """Сценарий шоураннера + визуал арт-директора + решения режиссёра по каждой сцене.
+    Кто из них не ответил — снимаем без его части (образ шоураннера, средний план)."""
     script = copy.deepcopy(story)
     shots = (direction or {}).get("scenes") or []
     for i, scene in enumerate(script["scenes"]):
         shot = shots[i] if i < len(shots) else {"shot": "medium", "duration": "8"}
         for field in DIRECTION_FIELDS:
             scene[field] = shot.get(field, "")
+    script.update(look="", costumes={}, avoid=[])
+    if art:
+        script["look"] = art["look"].strip()
+        # Образ без «нашей вещи» исказил бы товар — тогда остаётся образ шоураннера
+        if GARMENT in art["outfit"].lower():
+            script["outfit"] = art["outfit"].strip()
+        script["costumes"] = {c["slug"].strip().lower(): c["outfit"].strip() for c in art["costumes"]
+                              if c["outfit"].strip()}
+        script["avoid"] = [a.strip() for a in art["avoid"] if a.strip()][:8]
     return script
 
 
@@ -320,11 +376,15 @@ def _notes(verdict: dict[str, Any], target: str) -> str:
     return "\n".join(f"- {i['text']}" for i in verdict["issues"] if i["target"] == target)
 
 
-async def _one_round(session: AsyncSession, context: str, story: dict[str, Any], cast: list[StudioActor],
-                     direction_notes: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Один круг студии: кастинг → режиссёр → проверка кодом (длина, цена) → продюсер. Возвращает сценарий и вердикт."""
+async def _one_round(session: AsyncSession, context: str, style: str, product: str, story: dict[str, Any],
+                     cast: list[StudioActor], art: dict[str, Any] | None, notes: dict[str, str],
+                     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+    """Один круг студии: кастинг → арт-директор (если сюжет или его образ надо менять) → режиссёр → проверка кодом
+    (длина, цена) → продюсер. Возвращает сценарий, вердикт и визуал арт-директора (для следующего круга)."""
     await _casting(session, story, cast)
-    script = _merge(story, await _director(story, cast, direction_notes))
+    if art is None or notes.get("art"):
+        art = await _art_director(style, story, cast, product, notes.get("art", "")) or art
+    script = _merge(story, art, await _director(story, cast, art, notes.get("direction", "")))
     issues = studio.normalize(script, {a.slug for a in cast})
     missing = len(await studio.missing_portraits(session, script))
     studio.clamp_durations(script, missing)
@@ -337,7 +397,7 @@ async def _one_round(session: AsyncSession, context: str, story: dict[str, Any],
     verdict["issues"] += [{"target": "story", "text": i, "blocking": True} for i in issues if i not in mentioned]
     if len(script["scenes"]) < MIN_SCENES:
         verdict["verdict"] = "revise"
-    return script, verdict
+    return script, verdict, art
 
 
 async def make_script(session: AsyncSession, post: ChannelPost, request: str = "") -> dict[str, Any] | None:
@@ -350,21 +410,24 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
     cast = await studio.active_cast(session)
     number = await episode_number(session, post)
     context = await _context(session, post, cast, number)
+    style = await studio.get_style(session)
+    product = f"«{post.product.name}» ({post.product.category})"
     current = parse_script(post) if request else None
-    direction_notes = ""
+    notes: dict[str, str] = {}
     if current and (critic := current.get("critic")):
         # Владелец может сослаться на советы продюсера («перепиши с учётом советов») — агенты их видят
         critic.setdefault("issues", [])
         if story_notes := _notes(critic, "story"):
             request += f"\n\nЗамечания продюсера к этому варианту:\n{story_notes}"
-        direction_notes = _notes(critic, "direction")
+        notes = {"art": _notes(critic, "art"), "direction": _notes(critic, "direction")}
     story = await _showrunner(context, current, request)
     if story is None:
         return None
 
     best: dict[str, Any] | None = None
+    art: dict[str, Any] | None = None
     for round_no in range(1, MAX_ROUNDS + 1):
-        script, verdict = await _one_round(session, context, story, cast, direction_notes)
+        script, verdict, art = await _one_round(session, context, style, product, story, cast, art, notes)
         script["critic"], script["number"] = {**verdict, "rounds": round_no}, number
         if best is None or verdict["score"] >= best["critic"]["score"]:
             best = script
@@ -372,7 +435,9 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
         if approved or round_no == MAX_ROUNDS:
             break
         logger.info("Episode %s: producer returned script (score %s)", post.id, verdict["score"])
-        direction_notes = _notes(verdict, "direction")
+        notes = {"art": _notes(verdict, "art"), "direction": _notes(verdict, "direction")}
         if story_notes := _notes(verdict, "story"):
             story = await _showrunner(context, script, "Продюсер вернул на доработку:\n" + story_notes) or story
+            # Новый сюжет — арт-директор заново одевает героев
+            art = None
     return best if len(best["scenes"]) >= MIN_SCENES else None
