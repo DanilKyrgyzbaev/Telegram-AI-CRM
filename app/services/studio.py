@@ -23,16 +23,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.series import LINE_LIMIT, SERIES_TITLE, episode_caption, parse_script
 from app.config import get_settings
 from app.models import AppSetting, ChannelPost, StudioActor, StudioTrack
-from app.services import fal, music
+from app.services import fal, music, shot_recipes, storyboard
+from app.services.shot_recipes import DURATIONS, SHOTS
 from app.services.broadcasts import utcnow
 from app.services.series_video import FRAME_PRICE, PORTRAIT_PRICE, VIDEO_PRICE_SEC, CastMember, episode_path
 
 logger = logging.getLogger(__name__)
 
 # Длительности сцены, которые умеет Veo, и сколько сцен в серии
-DURATIONS = (4, 6, 8)
 MIN_SCENES, MAX_SCENES = 3, 5
-SHOTS = ("wide", "medium", "close_up", "over_shoulder", "insert")
 SHOT_LABELS = {"wide": "общий план", "medium": "средний план", "close_up": "крупный план",
                "over_shoulder": "через плечо", "insert": "деталь"}
 
@@ -63,7 +62,7 @@ Don't: текст, надписи и логотипы в кадре, водян�
 BIBLE_PROMPT_LIMIT = 6000
 
 # Какие поля сценария можно править руками (владелец в боте, позже — в админке)
-SCENE_FIELDS = ("line", "speaker", "characters", "action", "place", "location", "shot", "camera", "lighting",
+SCENE_FIELDS = ("recipe", "line", "speaker", "characters", "action", "place", "location", "shot", "camera", "lighting",
                 "sound", "duration")
 EPISODE_FIELDS = ("title", "logline", "caption", "outfit", "wearer", "summary", "look", "costumes", "avoid")
 # В этих статусах сценарий ещё можно менять: после правки серию надо снять заново (снятые сцены не пропадут)
@@ -308,14 +307,20 @@ def estimate_cost(script: dict[str, Any], missing: int = 0) -> dict[str, float]:
 def normalize(script: dict[str, Any], known: set[str]) -> list[str]:
     """Чинит то, что можно починить кодом, и возвращает проблемы, которые должен исправить сценарист."""
     issues = []
-    scenes = [s for s in script.get("scenes") or [] if (s.get("line") or "").strip()]
+    fmt = script.setdefault("format", "series")
+    for scene in script.get("scenes") or []:
+        # Рецепт, которого нет или который не для этого формата, — убираем: сцена снимется по общим правилам
+        recipe = shot_recipes.REGISTRY.get((scene.get("recipe") or "").strip())
+        scene["recipe"] = recipe.id if recipe and fmt in recipe.formats else ""
+    # Сцена без реплики допустима только в рецепте без речи (показ товара, деталь)
+    scenes = [s for s in script.get("scenes") or [] if (s.get("line") or "").strip() or _silent(s)]
     if len(scenes) < MIN_SCENES:
-        issues.append(f"сцен с репликой {len(scenes)}, нужно {MIN_SCENES}–{MAX_SCENES}")
+        issues.append(f"сцен {len(scenes)}, нужно {MIN_SCENES}–{MAX_SCENES}")
     if len(scenes) > MAX_SCENES:
         issues.append(f"сцен {len(scenes)} — оставлены первые {MAX_SCENES}")
         scenes = scenes[:MAX_SCENES]
     for n, scene in enumerate(scenes, 1):
-        line = scene["line"].strip()
+        line = (scene.get("line") or "").strip()
         if len(line) > LINE_LIMIT:
             issues.append(f"сцена {n}: реплика длиннее {LINE_LIMIT} символов — обрезана, сократите")
         scene["line"] = line[:LINE_LIMIT]
@@ -327,7 +332,9 @@ def normalize(script: dict[str, Any], known: set[str]) -> list[str]:
             elif slug not in characters:
                 characters.append(slug)
         speaker = (scene.get("speaker") or "").strip().lower()
-        if speaker not in known:
+        if not line and _silent(scene):
+            speaker = ""
+        elif speaker not in known:
             issues.append(f"сцена {n}: говорит неизвестный герой «{speaker}»")
             speaker = characters[0] if characters else ""
         # Говорящий всегда в кадре
@@ -336,11 +343,13 @@ def normalize(script: dict[str, Any], known: set[str]) -> list[str]:
         if len(characters) > 2:
             issues.append(f"сцена {n}: в кадре {len(characters)} героя — видеомодель справляется максимум с двумя")
         scene["characters"], scene["speaker"] = characters, speaker
-        try:
-            duration = int(scene.get("duration") or 8)
-        except (TypeError, ValueError):
-            duration = 8
-        scene["duration"] = duration if duration in DURATIONS else 8
+        board_scene = storyboard.StoryboardScene.model_validate(scene)
+        if recipe := board_scene.recipe_obj:
+            # Настройки рецепта — туда, где их не задал режиссёр; длительность — ближайшая допустимая
+            storyboard.apply_recipe(board_scene, recipe)
+            scene.update(purpose=board_scene.purpose, camera=board_scene.camera, shot=board_scene.shot)
+        scene["duration"] = board_scene.duration if board_scene.duration in storyboard.allowed_durations(
+            board_scene) else storyboard.nearest_duration(board_scene.duration, storyboard.allowed_durations(board_scene))
         if scene["duration"] < min_duration(line):
             issues.append(f"сцена {n}: реплика не успеет прозвучать за {scene['duration']} с")
         if scene.get("shot") not in SHOTS:
@@ -354,7 +363,15 @@ def normalize(script: dict[str, Any], known: set[str]) -> list[str]:
     script["wearer"] = wearer
     if wearer and not any(wearer in s["characters"] for s in scenes):
         issues.append("герой, который носит нашу вещь, не появляется ни в одной сцене")
+    # Что требует рецепт (герой, реплика, наша вещь на герое) — код этого не починит, исправит сценарист
+    issues += storyboard.check(storyboard.Storyboard.from_script(script), wearer=wearer)
     return issues
+
+
+def _silent(scene: dict[str, Any]) -> bool:
+    """Сцена по рецепту без реплики (показ товара, деталь, призыв)."""
+    recipe = shot_recipes.REGISTRY.get(scene.get("recipe") or "")
+    return recipe is not None and not recipe.speech
 
 
 def clamp_durations(script: dict[str, Any], missing: int = 0) -> None:
@@ -363,12 +380,19 @@ def clamp_durations(script: dict[str, Any], missing: int = 0) -> None:
     scenes = script.get("scenes") or []
     while (estimate_cost(script, missing)["total"] > settings.studio_budget_usd
            or total_seconds(script) > settings.studio_max_seconds):
-        spare = [s for s in scenes if s["duration"] > min_duration(s["line"])]
+        spare = [s for s in scenes if _shorter(s) is not None]
         if not spare:
             return
         # Сначала — сцену с самым большим запасом, при равенстве — с самой короткой репликой
         scene = max(spare, key=lambda s: (s["duration"] - min_duration(s["line"]), -len(s["line"])))
-        scene["duration"] = DURATIONS[DURATIONS.index(scene["duration"]) - 1]
+        scene["duration"] = _shorter(scene)
+
+
+def _shorter(scene: dict[str, Any]) -> int | None:
+    """Следующая, более короткая длительность сцены: допустимая рецептом и такая, что реплика успеет прозвучать."""
+    allowed = storyboard.allowed_durations(storyboard.StoryboardScene.model_validate(scene))
+    shorter = [d for d in allowed if min_duration(scene.get("line", "")) <= d < scene["duration"]]
+    return max(shorter) if shorter else None
 
 
 def budget_issues(script: dict[str, Any], missing: int = 0) -> list[str]:
@@ -485,6 +509,10 @@ def _value(field: str, value: str, known: set[str]) -> Any:
         if not value.isdigit() or int(value) not in DURATIONS:
             raise ValueError("длительность сцены — 4, 6 или 8 секунд")
         return int(value)
+    if field == "recipe":
+        if value and value not in shot_recipes.REGISTRY:
+            raise ValueError(f"неизвестный рецепт «{value}»")
+        return value
     if field == "shot":
         if value not in SHOTS:
             raise ValueError("план — один из: " + ", ".join(SHOTS))
@@ -555,6 +583,7 @@ async def apply_edits(session: AsyncSession, post: ChannelPost, edits: list[tupl
         target = scenes[scene_no - 1] if scene_no else script
         try:
             parsed = _value(field, value, known)
+            _fits_recipe(script, target, field, parsed)
         except ValueError as e:
             errors.append(f"{where}, «{field}»: {e}")
             continue
@@ -566,6 +595,19 @@ async def apply_edits(session: AsyncSession, post: ChannelPost, edits: list[tupl
     if not errors and changed:
         await save_script(session, post, script)
     return errors
+
+
+def _fits_recipe(script: dict[str, Any], scene: dict[str, Any], field: str, value: Any) -> None:
+    """Длительность и рецепт сцены согласованы с рецептом и форматом. ValueError — нет (текст для владельца)."""
+    if field == "recipe" and value:
+        recipe = shot_recipes.get(value)
+        if script.get("format", "series") not in recipe.formats:
+            raise ValueError(f"рецепт «{value}» не для формата «{script.get('format', 'series')}»")
+        if scene.get("duration") not in recipe.durations:
+            scene["duration"] = recipe.default_duration
+    if field == "duration" and (recipe := shot_recipes.REGISTRY.get(scene.get("recipe") or "")):
+        if value not in recipe.durations:
+            raise ValueError(f"рецепту «{recipe.id}» подходит {', '.join(map(str, recipe.durations))} с")
 
 
 async def edit_script(session: AsyncSession, post: ChannelPost, scene_no: int, field: str, value: str) -> str:

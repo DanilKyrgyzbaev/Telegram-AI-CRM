@@ -21,7 +21,7 @@ from app.ai import owner, prompter
 from app.ai.series import parse_script
 from app.db import SessionLocal
 from app.models import ChannelPost, Product, StudioActor, StudioMessage, StudioTrack
-from app.services import fal, music, studio
+from app.services import fal, music, shot_recipes, studio
 from app.config import get_settings
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import STATUS_LABELS, restart_episode_script, start_generation, start_shooting
@@ -141,6 +141,7 @@ class StudioView(BaseView):
             "cost": studio.estimate_cost(script, len(missing)), "seconds": studio.total_seconds(script),
             "missing": missing, "actors": actors, "names": {a.slug: a.name for a in actors},
             "shots": studio.SHOTS, "shot_labels": studio.SHOT_LABELS, "durations": studio.DURATIONS,
+            "recipes": shot_recipes.for_format(script.get("format", "series")),
             "editable": post.status in studio.EDITABLE and bool(script.get("scenes")),
             "can_shoot": post.status in ("script_ready", "failed") and bool(script.get("scenes")),
             "can_publish": post.status == "draft" and episode_path(post).exists(),

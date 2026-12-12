@@ -17,6 +17,7 @@ import logging
 from typing import Any
 
 from app.ai.studio import FILTER_RULES, GARMENT, _ask, _dump
+from app.services import shot_recipes
 from app.services.series_video import CastMember
 
 logger = logging.getLogger(__name__)
@@ -48,7 +49,7 @@ PROMPTS_SCHEMA = {
     "additionalProperties": False,
 }
 # Поля сцены и серии, от которых зависят промпты: изменилось что-то из них — промпт пишется заново
-SCENE_FIELDS = ("place", "location", "action", "characters", "speaker", "line", "sound", "shot", "camera",
+SCENE_FIELDS = ("recipe", "place", "location", "action", "characters", "speaker", "line", "sound", "shot", "camera",
                 "lighting", "duration")
 EPISODE_FIELDS = ("look", "outfit", "wearer", "costumes", "avoid")
 
@@ -88,6 +89,8 @@ async def ensure_prompts(script: dict[str, Any], cast: dict[str, CastMember]) ->
         "characters": [names.get(c, c) for c in s.get("characters") or []],
         "speaker": names.get(s.get("speaker", ""), s.get("speaker", "")), "line_length": len(s.get("line", "")),
         "sound": s.get("sound"),
+        # Правила проверенного типа кадра (app/services/shot_recipes.py)
+        "recipe_rules": recipe.rules if (recipe := shot_recipes.REGISTRY.get(s.get("recipe") or "")) else "",
     } for i, s in ((i, scenes[i]) for i in todo)]
     result = await _ask("prompter", PROMPTER_PROMPT, f"Серия:\n{_dump(brief)}\n\nСцены:\n{_dump(shots)}",
                         PROMPTS_SCHEMA, max_tokens=8192)

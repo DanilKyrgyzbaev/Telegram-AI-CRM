@@ -74,8 +74,16 @@
       <div class="card mb-3">
         <div class="card-header">
           <h3 class="card-title">Сцена {{ n }} · {{ shot_labels.get(s.shot, s.shot) }} · {{ s.duration }} с</h3>
+          {% if s.purpose %}<span class="text-secondary small ms-2">— {{ s.purpose }}</span>{% endif %}
         </div>
         <div class="card-body row g-2">
+          <div class="col-12"><label class="form-label">Тип кадра (рецепт)</label>
+            <select class="form-select" name="s{{ n }}_recipe" {{ ro }}>
+              <option value="" {% if not s.recipe %}selected{% endif %}>— без рецепта —</option>
+              {% for r in recipes %}
+              <option value="{{ r.id }}" {% if r.id == s.recipe %}selected{% endif %}>{{ r.title }} — {{ r.purpose }} ({{ r.durations|join("/") }} с)</option>
+              {% endfor %}
+            </select></div>
           <div class="col-md-8"><label class="form-label">Реплика (до 70 символов)</label>
             <input class="form-control" name="s{{ n }}_line" value="{{ s.line }}" maxlength="70" {{ ro }}></div>
           <div class="col-md-4"><label class="form-label">Говорит</label>
