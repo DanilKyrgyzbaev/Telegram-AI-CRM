@@ -1,0 +1,105 @@
+# CI/CD: тесты на каждом PR и после слияния; затем автоматическое обновление сервера.
+#
+# Деплой включается переменной репозитория DEPLOY_ENABLED=true (Settings → Secrets and variables → Actions →
+# Variables), пока её нет — workflow только проверяет код. Что нужно для деплоя, см. DEPLOY.md, п. 10.
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # Кнопка «Run workflow» во вкладке Actions: переразвернуть main вручную
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Тесты
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: crm
+          POSTGRES_PASSWORD: crm
+          POSTGRES_DB: crm
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U crm -d crm"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      # Только для тестов: настоящих ключей в CI нет, платные API тесты не вызывают
+      BOT_TOKEN: "0:ci"
+      SECRET_KEY: ci-only-secret-key-not-for-production
+      ADMIN_API_KEY: ci-only-api-key-not-for-production
+      DATABASE_URL: postgresql+asyncpg://crm:crm@localhost:5432/crm
+      PGPASSWORD: crm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.lock
+            requirements-dev.txt
+      # Те же версии, что ставит сервер (Dockerfile)
+      - run: pip install -r requirements.lock -r requirements-dev.txt
+      # Тестовая база для очереди задач AI-студии (tests/conftest.py)
+      - run: psql -h localhost -U crm -d crm -c "CREATE DATABASE crm_test"
+      - name: Миграции применяются к пустой базе
+        run: alembic upgrade head
+      - name: Для всех правок моделей есть миграции
+        run: alembic check
+      - run: pytest -q
+
+  deploy:
+    name: Деплой на сервер
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # В окружении production лежат секреты сервера; в его настройках можно включить ручное одобрение деплоя
+    environment: production
+    # Два деплоя одновременно не идут: следующий ждёт, пока закончится текущий
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    env:
+      HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ vars.DEPLOY_USER || 'root' }}
+      DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/opt/telegram-ai-crm' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: SSH-ключ для сервера
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$HOST" ] || [ -z "$SSH_KEY" ] || [ -z "$KNOWN_HOSTS" ]; then
+            echo "::error::Не заданы секреты DEPLOY_HOST, DEPLOY_SSH_KEY и DEPLOY_KNOWN_HOSTS (DEPLOY.md, п. 10)"
+            exit 1
+          fi
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          # Отпечаток сервера заранее известен: подменённый сервер ключ не получит
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf 'Host server\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/deploy\n  IdentitiesOnly yes\n' \
+            "$HOST" "$DEPLOY_USER" > ~/.ssh/config
+      # Как ручная загрузка из DEPLOY.md, п. 3: .env, бэкапы и файлы сервера не трогаем
+      - name: Загрузка кода
+        run: |
+          rsync -az --exclude '/.git' --exclude '/.github' --exclude '/.env' --exclude '/backups' --exclude '/var' \
+            --exclude '/ACCESS.md' --exclude '.venv*' --exclude '__pycache__' --exclude '.idea' \
+            ./ "server:$DEPLOY_PATH/"
+      # Бэкап базы, пересборка и перезапуск; миграции api применяет сам при старте
+      - name: Обновление
+        run: ssh server "cd '$DEPLOY_PATH' && sh deploy/update.sh"
+      - name: Проверка, что всё поднялось
+        run: |
+          ssh server "cd '$DEPLOY_PATH' && for i in \$(seq 36); do
+            curl -fsS http://localhost:8000/health && exit 0; sleep 5
+          done; echo 'API не ответило за 3 минуты'; docker compose ps; docker compose logs --tail 80 api bot; exit 1"

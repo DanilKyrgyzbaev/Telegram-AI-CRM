@@ -1,21 +1,17 @@
-# Security Policy
+# Безопасность / Security
 
-## Supported Versions
+## Какая версия поддерживается
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
+Поддерживается только текущий код в ветке `main` — он и работает на сервере. Отдельных версий с исправлениями нет.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 5.1.x   | :white_check_mark: |
-| 5.0.x   | :x:                |
-| 4.0.x   | :white_check_mark: |
-| < 4.0   | :x:                |
+## Как сообщить об уязвимости
 
-## Reporting a Vulnerability
+Не создавайте публичный issue: пока уязвимость не исправлена, о ней не должны знать все.
 
-Use this section to tell people how to report a vulnerability.
+Сообщите закрыто: вкладка **Security** → **Report a vulnerability**. Сообщение увидит только владелец репозитория.
+Опишите, что не так, как это повторить и чем это грозит (например, доступ к данным покупателей или к админке).
 
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+Отвечу в течение нескольких дней. Если уязвимость подтвердится, исправлю её и напишу, когда исправление
+будет на сервере.
+
+*Please report vulnerabilities privately via **Security → Report a vulnerability**, not in public issues.*
