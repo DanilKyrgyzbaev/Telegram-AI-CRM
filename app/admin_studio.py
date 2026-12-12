@@ -21,11 +21,13 @@ from app.ai import owner, prompter
 from app.ai.series import parse_script
 from app.db import SessionLocal
 from app.models import ChannelPost, Product, StudioActor, StudioMessage, StudioTrack
-from app.services import fal, jobs, music, shot_recipes, studio
+from app.services import fal, jobs, keyframes, music, shot_recipes, studio
 from app.config import get_settings
 from app.services.broadcasts import format_local, utcnow
-from app.services.channel_posts import STATUS_LABELS, restart_episode_script, start_generation, start_shooting
-from app.services.series_video import delete_episode_files, episode_path
+from app.services.channel_posts import (
+    STATUS_LABELS, restart_episode_script, start_generation, start_shooting, step_cost, step_message, storyboard,
+)
+from app.services.series_video import FRAME_PRICE, VIDEO_PRICE_SEC, delete_episode_files, episode_path, frame_path
 
 TABS = {"episodes": "🎞 Серии", "chat": "💬 Чат со студией", "cast": "🎭 Актёры", "music": "🎵 Музыка",
         "bible": "📖 Библия и стиль"}
@@ -145,9 +147,9 @@ class StudioView(BaseView):
             "shots": studio.SHOTS, "shot_labels": studio.SHOT_LABELS, "durations": studio.DURATIONS,
             "recipes": shot_recipes.for_format(script.get("format", "series")),
             "editable": post.status in studio.EDITABLE and bool(script.get("scenes")),
-            "can_shoot": post.status in ("script_ready", "failed") and bool(script.get("scenes")),
+            "can_shoot": post.status in ("script_ready", "storyboard", "failed") and bool(script.get("scenes")),
             "can_publish": post.status == "draft" and episode_path(post).exists(),
-            "can_delete": post.status in ("draft", "failed", "script_ready"),
+            "can_delete": post.status in ("draft", "failed", "script_ready", "storyboard"),
             "video": _video_url(post), "product": post.product,
             "costumes": "\n".join(f"{slug}: {outfit}" for slug, outfit in (script.get("costumes") or {}).items()),
             "avoid": "\n".join(script.get("avoid") or []),
@@ -156,8 +158,55 @@ class StudioView(BaseView):
             "fresh": [prompter.has_prompts(script, s) for s in script.get("scenes") or []],
             "refresh": REFRESH_SECONDS if post.status in ("generating", "shooting") else 0,
             "job": await jobs.last_job(session, post.id), "stage_labels": jobs.STAGE_LABELS,
+            **await self._storyboard_context(session, post),
             "local": lambda value: format_local(value, "%d.%m %H:%M"),
         }
+
+    async def _storyboard_context(self, session: AsyncSession, post: ChannelPost) -> dict[str, Any]:
+        """Раскадровка для страницы серии: кадры, их состояние, оценка и реальные траты по сценам."""
+        script = parse_script(post)
+        if not script.get("scenes"):
+            return {"board": [], "next_step": ""}
+        script, keys, drawn, states = await storyboard(session, post)
+        spend = (script.get("spend") or {}).get("scenes") or {}
+        board = []
+        for state, scene in zip(states, script["scenes"]):
+            path = frame_path(post, state["key"])
+            board.append({
+                **state, "label": keyframes.LABELS[state["status"]],
+                "image": f"/media/episodes/{post.id}/frames/{state['key']}.jpg?v={int(path.stat().st_mtime)}"
+                         if state["key"] in drawn else None,
+                "estimate": FRAME_PRICE + int(scene.get("duration", 8)) * VIDEO_PRICE_SEC,
+                "spent": spend.get(str(state["n"]), 0.0),
+            })
+        ready = keyframes.all_approved(script, keys, drawn)
+        next_step = "shoot" if ready else "frames"
+        return {"board": board, "next_step": next_step, "step_cost": await step_cost(session, post, next_step),
+                "spend": script.get("spend") or {}, "any_rejected": any(s["status"] == "rejected" for s in states),
+                "any_drawn": bool(drawn)}
+
+    async def _keyframe_action(self, session: AsyncSession, post: ChannelPost, action: str, form: FormData) -> str:
+        if post.status not in ("storyboard", "failed"):
+            return _url("episode", post.id, err="Раскадровку сейчас нельзя менять")
+        script, keys, drawn, _ = await storyboard(session, post)
+        scene = int(str(form.get("scene") or 0))
+        if action == "kf_reject":
+            try:
+                key = keyframes.reject(script, keys, scene, str(form.get("note", "")))
+            except ValueError as e:
+                return _url("episode", post.id, err=str(e))
+            frame_path(post, key).unlink(missing_ok=True)
+            message = f"Кадр {scene} отправлен на перерисовку — нажмите «Перерисовать», когда отметите все"
+        else:
+            done = keyframes.approve(script, keys, drawn, None if action == "kf_approve_all" else [scene])
+            message = f"Одобрено кадров: {len(done)}"
+        post.script = json.dumps(script, ensure_ascii=False)
+        await session.commit()
+        if action == "kf_approve_all":
+            claimed, kind = await start_shooting(session, post.id)
+            if claimed is not None:
+                message = step_message(claimed, kind, await step_cost(session, claimed, kind))
+        return _url("episode", post.id, msg=message)
 
     # ── Действия ────────────────────────────────────────────────────────
 
@@ -210,9 +259,12 @@ class StudioView(BaseView):
                 return _url("episode", post.id, err="Не сохранено: " + "; ".join(errors))
             return _url("episode", post.id, msg="Сценарий сохранён — снимите серию, когда он готов")
         if action == "shoot":
-            if await start_shooting(session, post.id) is None:
+            claimed, kind = await start_shooting(session, post.id)
+            if claimed is None:
                 return _url("episode", post.id, err="Серию уже снимают или снимать нечего")
-            return _url("episode", post.id, msg="Съёмка началась — 3–8 минут, видео придёт и в Telegram")
+            return _url("episode", post.id, msg=step_message(claimed, kind, await step_cost(session, claimed, kind)))
+        if action in ("kf_approve", "kf_approve_all", "kf_reject"):
+            return await self._keyframe_action(session, post, action, form)
         if action == "prompts":
             # Промпт-инженер пишет промпты заранее — посмотреть, что уйдёт в генераторы (съёмка возьмёт их же)
             script = parse_script(post)
@@ -241,7 +293,7 @@ class StudioView(BaseView):
             await session.commit()
             return _url("episode", post.id, msg="Серия выйдет в канал и Instagram в течение минуты")
         if action == "delete":
-            if post.status not in ("draft", "failed", "script_ready"):
+            if post.status not in ("draft", "failed", "script_ready", "storyboard"):
                 return _url("episode", post.id, err="Эту серию сейчас нельзя удалить")
             delete_episode_files(post)
             await session.delete(post)

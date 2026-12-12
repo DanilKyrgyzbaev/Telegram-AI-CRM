@@ -10,7 +10,9 @@ from collections.abc import Awaitable, Callable
 import aiohttp
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
-from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+from aiogram.types import (
+    BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, LinkPreviewOptions,
+)
 from aiogram.types import Message as TgMessage
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,8 +27,12 @@ from app.instagram import api as instagram
 from app.models import ChannelPost, StudioJob
 from app.services.broadcasts import format_local, utcnow
 from app.services.reel_video import ReelError, parse_reel, reel_video
-from app.services import fal, jobs, music, studio
-from app.services.series_video import EpisodeError, delete_episode_files, delete_parts, episode_path, render_episode
+from app.services import fal, jobs, keyframes, music, studio
+from app.services.series_video import (
+    PORTRAIT_PRICE, EpisodeError, add_spend, delete_episode_files, delete_parts, draw_keyframes, episode_path,
+    frame_keys, frame_path, render_episode,
+)
+from app.services.music import MUSIC_PRICE
 from app.services.story_image import story_image
 from app.services.wb_images import CAPTION_LIMIT, product_photo
 
@@ -35,6 +41,8 @@ logger = logging.getLogger(__name__)
 STATUS_LABELS = {
     "generating": "AI пишет…",
     "script_ready": "сценарий ждёт одобрения",
+    "keyframes": "рисуются кадры",
+    "storyboard": "кадры ждут одобрения",
     "shooting": "снимается",
     "draft": "черновик",
     "scheduled": "ждёт публикации",
@@ -203,16 +211,17 @@ async def _episode_failed(bot: Bot, post: ChannelPost, reason: str) -> None:
 
 async def send_script_to_admins(bot: Bot, session: AsyncSession, post: ChannelPost) -> None:
     """Сценарий серии на одобрение: съёмка (платная) начнётся только по кнопке «Снимать»."""
-    cost = await studio.shoot_cost(session, post)
+    cost = await step_cost(session, post, "frames")
     rows = []
     if (parse_script(post).get("critic") or {}).get("issues"):
         rows.append([InlineKeyboardButton(text="🔧 Исправить замечания продюсера", callback_data=f"post:fix:{post.id}")])
     if await studio.remarks(session, post):
         # Продюсер против — съёмка через подтверждение (post:shootask)
-        rows.append([InlineKeyboardButton(text=f"⚠️ Снимать, несмотря на замечания (~${cost:.2f})",
+        rows.append([InlineKeyboardButton(text=f"⚠️ Раскадровка, несмотря на замечания (~${cost:.2f})",
                                           callback_data=f"post:shootask:{post.id}")])
     else:
-        rows.append([InlineKeyboardButton(text=f"🎬 Снимать (~${cost:.2f})", callback_data=f"post:shoot:{post.id}")])
+        rows.append([InlineKeyboardButton(text=f"🖼 Нарисовать раскадровку (~${cost:.2f})",
+                                          callback_data=f"post:shoot:{post.id}")])
     rows.append([InlineKeyboardButton(text="🔄 Другой сюжет", callback_data=f"post:rewrite:{post.id}"),
                  InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}")])
     keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
@@ -256,8 +265,90 @@ async def fail_script_job(bot: Bot, job: StudioJob, reason: str) -> None:
                               "Попробуйте ещё раз — «Другой сюжет» или «Переписать».")
 
 
+async def storyboard(session: AsyncSession, post: ChannelPost) -> tuple[dict, list[str], set[str], list[dict]]:
+    """Раскадровка серии: сценарий, отпечатки кадров, какие кадры нарисованы и их состояние для владельца."""
+    script = parse_script(post)
+    keys = frame_keys(script, await studio.cast_members(session, script))
+    drawn = {k for k in keys if frame_path(post, k).exists()}
+    return script, keys, drawn, keyframes.states(script, keys, drawn)
+
+
+async def _prepare_cast(session: AsyncSession, script: dict, stage: Callable[[str], Awaitable[None]]) -> dict:
+    """Портреты новых героев (платно, учитывается в тратах) и промпты сцен — перед кадрами."""
+    await stage("portraits")
+    missing = len(await studio.missing_portraits(session, script))
+    await studio.ensure_portraits(session, script)
+    if missing:
+        add_spend(script, "portraits", missing * PORTRAIT_PRICE)
+    cast = await studio.cast_members(session, script)
+    # Промпт-инженер пишет промпты для сцен без них (или изменённых) — по финальному сценарию
+    await stage("prompts")
+    await prompter.ensure_prompts(script, cast)
+    return cast
+
+
+async def run_frames_job(bot: Bot, job: StudioJob, stage: Callable[[str], Awaitable[None]]) -> None:
+    """Задача очереди «нарисовать раскадровку»: ключевые кадры сцен, которых нет (и отклонённые — с пожеланием
+    владельца), с проверкой QC. Видео не снимается — раскадровка уходит владельцу на одобрение."""
+    async with SessionLocal() as session:
+        post = await session.get(ChannelPost, job.post_id)
+        if post is None:
+            return
+        script = parse_script(post)
+        try:
+            cast = await _prepare_cast(session, script, stage)
+            keys = frame_keys(script, cast)
+            await draw_keyframes(post, script, cast, keyframes.redraw_notes(script, keys), on_stage=stage)
+            keyframes.after_drawing(script, keys, {k for k in keys if frame_path(post, k).exists()})
+        except BaseException:
+            # Траты, отчёт QC и промпты по уже нарисованным кадрам сохраняются — повтор возьмёт их
+            post.script = json.dumps(script, ensure_ascii=False)
+            await session.commit()
+            raise
+        post.script = json.dumps(script, ensure_ascii=False)
+        post.status, post.error = "storyboard", None
+        await session.commit()
+        await send_storyboard_to_admins(bot, session, post)
+
+
+async def send_storyboard_to_admins(bot: Bot, session: AsyncSession, post: ChannelPost) -> None:
+    """Раскадровка в Telegram: альбом кадров с подписями и кнопки «одобрить все и оживить» / «перерисовать кадр»."""
+    script, keys, drawn, states = await storyboard(session, post)
+    names = {a.slug: a.name for a in await studio.active_cast(session)}
+    media = []
+    for state, scene in zip(states, script.get("scenes") or []):
+        if state["key"] not in drawn:
+            continue
+        caption = (f"Сцена {state['n']} · {studio.SHOT_LABELS.get(scene.get('shot', ''), '')} · "
+                   f"{scene.get('duration', 8)} с · {keyframes.LABELS[state['status']]}")
+        if scene.get("line"):
+            caption += f"\n{names.get(scene.get('speaker', ''), scene.get('speaker', ''))}: «{scene['line']}»"
+        media.append(InputMediaPhoto(media=BufferedInputFile(frame_path(post, state["key"]).read_bytes(),
+                                                             f"scene-{state['n']}.jpg"), caption=caption[:1000]))
+    video = sum(int(s.get("duration", 8)) for s in script.get("scenes") or []) * studio.VIDEO_PRICE_SEC
+    rows = [[InlineKeyboardButton(text=f"✅ Одобрить все и оживить (~${video:.2f})",
+                                  callback_data=f"post:kfok:{post.id}")]]
+    redraw = [InlineKeyboardButton(text=f"🔁 Кадр {s['n']}", callback_data=f"post:kfredo:{post.id}:{s['n']}")
+              for s in states if s["key"] in drawn]
+    rows += [redraw[i:i + 5] for i in range(0, len(redraw), 5)]
+    rows.append([InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}")])
+    spent = (script.get("spend") or {}).get("total", 0)
+    text = (f"🖼 Раскадровка серии #{post.id} «{html.escape(script.get('title', ''))}» — посмотрите кадры.\n"
+            f"Потрачено на кадры: ${spent:.2f}. Оживление (Veo) начнётся только после одобрения всех кадров.\n"
+            f"Перерисовать с пожеланием — напишите мне: «серия {post.id}, кадр 2: Аня с чёлкой, без каски».")
+    for chat_id in get_settings().admin_ids:
+        try:
+            if media:
+                await bot.send_media_group(chat_id, media)
+            await bot.send_message(chat_id, text, parse_mode="HTML",
+                                   reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        except TelegramAPIError:
+            logger.exception("Не удалось отправить раскадровку серии %s админу %s", post.id, chat_id)
+
+
 async def run_shoot_job(bot: Bot, job: StudioJob, stage: Callable[[str], Awaitable[None]]) -> None:
-    """Задача очереди «снять серию» (статус shooting ставит studio.claim_shooting). Сама не публикуется никогда.
+    """Задача очереди «оживить серию» (статус shooting ставит start_shooting) — только по одобренной раскадровке.
+    Сама не публикуется никогда.
 
     Снятые сцены сохраняются в кэше: повтор после сбоя или перезапуска доснимает только недостающие.
     Временные сбои уходят наверх — очередь повторит; окончательная неудача — fail_shoot_job.
@@ -266,19 +357,19 @@ async def run_shoot_job(bot: Bot, job: StudioJob, stage: Callable[[str], Awaitab
         post = await session.get(ChannelPost, job.post_id)
         if post is None:
             return
-        script = parse_script(post)
+        script, keys, drawn, _ = await storyboard(session, post)
+        if not keyframes.all_approved(script, keys, drawn):
+            # Оживлять можно только одобренную раскадровку — даже если задачу поставили в обход кнопок
+            post.status, post.error = "storyboard", None
+            await session.commit()
+            await _notify_admins(bot, f"🖼 Серия #{post.id}: не все кадры одобрены — сначала одобрите раскадровку.")
+            return
         # Прошлое видео снято по другому сценарию — опубликовать его с новой подписью нельзя
         episode_path(post).unlink(missing_ok=True)
         try:
-            # Новым героям сначала рисуем портреты — по ним рисуются все их кадры
-            await stage("portraits")
-            await studio.ensure_portraits(session, script)
             await stage("music")
             await _ensure_music(session, script)
-            cast = await studio.cast_members(session, script)
-            # Промпт-инженер пишет промпты для сцен без них (или изменённых) — по финальному сценарию
-            await stage("prompts")
-            await prompter.ensure_prompts(script, cast)
+            cast = await _prepare_cast(session, script, stage)
             await render_episode(post, script, cast, on_stage=stage)
         except BaseException:
             # Отчёт QC и промпты по уже снятым сценам сохраняются — повтор возьмёт их
@@ -302,7 +393,7 @@ async def fail_shoot_job(bot: Bot, job: StudioJob, reason: str) -> None:
 
 
 async def notify_job_retry(bot: Bot, job: StudioJob, reason: str, when) -> None:
-    what = "сценарий" if job.kind == "script" else "съёмка"
+    what = {"script": "сценарий", "frames": "раскадровка"}.get(job.kind, "съёмка")
     await _notify_admins(
         bot, f"⏳ Серия #{job.post_id}: {what} — временный сбой ({html.escape(reason[:200])}). "
              f"Повторю в {format_local(when, '%H:%M')} (попытка {job.attempts + 1} из {job.max_attempts}); "
@@ -315,7 +406,9 @@ async def _ensure_music(session: AsyncSession, script: dict) -> None:
     # Заметка о музыке от прошлой съёмки больше не верна
     script.setdefault("music", {}).pop("note", None)
     try:
-        await music.ensure_track(session, script)
+        if music.needs_generation(script):
+            await music.ensure_track(session, script)
+            add_spend(script, "music", MUSIC_PRICE)
     except (music.MusicError, fal.FalError) as e:
         logger.warning("Episode music was not generated: %s", e)
         script["music"] = {**script.get("music", {}), "generate_prompt": "", "note": f"трек не сочинён: {e}"}
@@ -328,7 +421,7 @@ async def recover_interrupted(bot: Bot) -> None:
         active = select(StudioJob.post_id).where(StudioJob.status.in_(("queued", "running")))
         posts = list(await session.scalars(
             select(ChannelPost).where(ChannelPost.kind == "episode",
-                                      ChannelPost.status.in_(("generating", "shooting")),
+                                      ChannelPost.status.in_(("generating", "keyframes", "shooting")),
                                       ChannelPost.id.not_in(active))
         ))
         for post in posts:
@@ -362,7 +455,8 @@ async def generate(bot: Bot, post_id: int, autopublish: bool = False, request: s
         # Серия: сценарий → одобрение админа → съёмка (платно) → черновик → публикация. Это долгая и платная работа —
         # она идёт через надёжную очередь задач (её выполняет бот, app/services/jobs.py)
         async with SessionLocal() as session:
-            await jobs.enqueue(session, post_id, "shoot" if status == "shooting" else "script", request)
+            kind = {"shooting": "shoot", "keyframes": "frames"}.get(status, "script")
+        await jobs.enqueue(session, post_id, kind, request)
         return
     async with SessionLocal() as session:
         post = await session.get(ChannelPost, post_id)
@@ -425,12 +519,40 @@ async def restart_episode_script(session: AsyncSession, post: ChannelPost, reque
     return True
 
 
-async def start_shooting(session: AsyncSession, post_id: int) -> ChannelPost | None:
-    """Платная съёмка одобренного сценария (или досъёмка после сбоя). None — уже снимается или нечего снимать."""
-    post = await studio.claim_shooting(session, post_id)
-    if post is not None:
-        start_generation(post.id)
-    return post
+async def start_shooting(session: AsyncSession, post_id: int) -> tuple[ChannelPost | None, str]:
+    """«Снимать» (или досъёмка после сбоя): если не все кадры раскадровки одобрены — рисуем кадры (frames),
+    иначе оживляем их (shoot). Возвращает серию и шаг; серия None — она уже в работе или снимать нечего."""
+    post = await session.get(ChannelPost, post_id)
+    if post is None or post.kind != "episode" or not post.script:
+        return None, ""
+    script, keys, drawn, _ = await storyboard(session, post)
+    if keyframes.all_approved(script, keys, drawn):
+        kind, claimed = "shoot", await studio.claim_status(
+            session, post_id, ("script_ready", "storyboard", "failed"), "shooting")
+    else:
+        kind, claimed = "frames", await studio.claim_status(
+            session, post_id, ("script_ready", "storyboard", "failed"), "keyframes")
+    if claimed is not None:
+        await jobs.enqueue(session, post_id, kind)
+    return claimed, kind
+
+
+def step_message(post: ChannelPost, kind: str, cost: float) -> str:
+    """Что запущено по «Снимать» — для владельца."""
+    if kind == "frames":
+        return (f"🖼 Рисую раскадровку серии #{post.id} (~${cost:.2f}) — пришлю кадры на одобрение через 1–3 минуты. "
+                "Оживлять (платно) начну только после вашего «Одобрить».")
+    return f"🎬 Оживляю одобренные кадры серии #{post.id} (~${cost:.2f}) — пришлю видео через 3–8 минут."
+
+
+async def step_cost(session: AsyncSession, post: ChannelPost, kind: str) -> float:
+    """Сколько стоит шаг: раскадровка — кадры, которых нет, и портреты; оживление — видео (и музыка, если заказана)."""
+    script, keys, drawn, _ = await storyboard(session, post)
+    if kind == "frames":
+        return studio.keyframes_cost(len([k for k in keys if k not in drawn]),
+                                     len(await studio.missing_portraits(session, script)))
+    cost = studio.estimate_cost(script)
+    return cost["video"] + cost["music"]
 
 
 async def create_auto_post(*, product_id: int | None = None, discount_id: int | None = None) -> None:

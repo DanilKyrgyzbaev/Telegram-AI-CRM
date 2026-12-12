@@ -66,7 +66,7 @@ SCENE_FIELDS = ("recipe", "line", "speaker", "characters", "action", "place", "l
                 "sound", "duration")
 EPISODE_FIELDS = ("title", "logline", "caption", "outfit", "wearer", "summary", "look", "costumes", "avoid")
 # В этих статусах сценарий ещё можно менять: после правки серию надо снять заново (снятые сцены не пропадут)
-EDITABLE = ("script_ready", "draft", "failed")
+EDITABLE = ("script_ready", "storyboard", "draft", "failed")
 
 
 # ── Актёры ──────────────────────────────────────────────────────────────────
@@ -494,6 +494,11 @@ async def remarks(session: AsyncSession, post: ChannelPost) -> list[str]:
     return blocking_issues(script, len(await missing_portraits(session, script))) if script.get("scenes") else []
 
 
+def keyframes_cost(to_draw: int, missing_portraits: int) -> float:
+    """Цена раскадровки: кадры, которых ещё нет (без перерисовок QC), и портреты новых героев."""
+    return to_draw * FRAME_PRICE + missing_portraits * PORTRAIT_PRICE
+
+
 async def shoot_cost(session: AsyncSession, post: ChannelPost) -> float:
     script = parse_script(post)
     return estimate_cost(script, len(await missing_portraits(session, script)))["total"]
@@ -628,14 +633,15 @@ async def save_script(session: AsyncSession, post: ChannelPost, script: dict[str
     await session.commit()
 
 
-async def claim_shooting(session: AsyncSession, post_id: int) -> ChannelPost | None:
-    """Атомарно переводит серию в съёмку: двойное нажатие «Снимать» не заплатит дважды. None — уже снимается
-    или нечего снимать."""
+async def claim_status(session: AsyncSession, post_id: int, statuses: tuple[str, ...],
+                       new_status: str) -> ChannelPost | None:
+    """Атомарно переводит серию в работу (рисовать кадры или оживлять): двойное нажатие не заплатит дважды.
+    None — серия уже в работе или ей нечего снимать."""
     claimed = await session.scalar(
         update(ChannelPost)
         .where(ChannelPost.id == post_id, ChannelPost.kind == "episode",
-               ChannelPost.status.in_(("script_ready", "failed")), ChannelPost.script != "")
-        .values(status="shooting", error=None)
+               ChannelPost.status.in_(statuses), ChannelPost.script != "")
+        .values(status=new_status, error=None)
         .returning(ChannelPost.id)
     )
     await session.commit()

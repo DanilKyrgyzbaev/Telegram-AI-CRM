@@ -12,8 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.series import parse_script
 from app.ai.tooling import tool
 from app.models import ChannelPost, StudioActor
-from app.services import fal, jobs, music, studio
-from app.services.channel_posts import STATUS_LABELS, restart_episode_script, start_shooting
+import json
+
+from app.services import fal, jobs, keyframes, music, studio
+from app.services.series_video import frame_path
+from app.services.channel_posts import (
+    STATUS_LABELS, restart_episode_script, start_shooting, step_cost, step_message, storyboard,
+)
 from app.services.studio import PORTRAIT_PRICE
 
 EPISODE_ID = {"type": "integer", "description": "Номер серии (#) из studio_board"}
@@ -41,6 +46,12 @@ STUDIO_TOOLS = [
          "вернёт — перескажи владельцу и предложи исправить (revise_script); despite_remarks=true — только если "
          "владелец после этого всё равно просит снимать.",
          {"post_id": EPISODE_ID, "despite_remarks": {"type": "boolean"}}),
+    tool("review_keyframes", "Раскадровка серии (ключевые кадры до оживления): status — показать состояние кадров; "
+         "approve_all — одобрить все нарисованные кадры и начать оживление (платно, назови цену); approve — одобрить "
+         "кадр scene; reject — перерисовать кадр scene с пожеланием note (по-английски для генератора, коротко).",
+         {"post_id": EPISODE_ID, "action": {"type": "string", "enum": ["status", "approve_all", "approve", "reject"]},
+          "scene": {"type": "integer", "description": "Номер сцены (для approve / reject), иначе 0"},
+          "note": {"type": "string", "description": "Пожелание к перерисовке или пустая строка"}}),
     tool("list_actors", "Актёры сериала: slug, имя, роль, характер, есть ли портрет.", {}, strict=False),
     tool("update_actor", "Добавляет актёра или меняет существующего (по slug). Пустая строка — поле не менять. "
          "appearance и voice — по-английски (их читает видеомодель), personality — по-русски. "
@@ -114,12 +125,14 @@ async def run_studio_tool(name: str, args: dict[str, Any], session: AsyncSession
                 issues := await studio.remarks(session, post)):
             return (f"Не снимаю: продюсер против серии #{post.id} — " + "; ".join(issues)
                     + ". Предложи владельцу исправить замечания (revise_script) или снять всё равно.")
-        claimed = await start_shooting(session, post.id)
+        claimed, kind = await start_shooting(session, post.id)
         if claimed is None:
-            return (f"Серию #{post.id} нельзя снимать сейчас (статус «{status}»): снимается одобренный сценарий "
-                    "или серия после сбоя.")
-        cost = await studio.shoot_cost(session, claimed)
-        return f"Снимаю серию #{claimed.id} (~${cost:.2f}); видео придёт владельцу через 3–8 минут."
+            return (f"Серию #{post.id} нельзя снимать сейчас (статус «{status}»): снимается одобренный сценарий, "
+                    "раскадровка или серия после сбоя.")
+        return step_message(claimed, kind, await step_cost(session, claimed, kind))
+
+    if name == "review_keyframes":
+        return await _review_keyframes(session, args)
 
     if name == "list_actors":
         actors = await session.scalars(select(StudioActor).order_by(StudioActor.role, StudioActor.id))
@@ -175,3 +188,33 @@ async def run_studio_tool(name: str, args: dict[str, Any], session: AsyncSession
         return f"{title} обновлён(а)."
 
     return f"Неизвестный инструмент {name}."
+
+
+async def _review_keyframes(session: AsyncSession, args: dict[str, Any]) -> str:
+    post = await _episode(session, args.get("post_id"))
+    if post is None:
+        return f"Серии #{args.get('post_id')} нет."
+    script, keys, drawn, states = await storyboard(session, post)
+    action, scene = args.get("action", "status"), int(args.get("scene") or 0)
+    if action == "status":
+        return f"Раскадровка #{post.id} ({STATUS_LABELS.get(post.status, post.status)}): " + "; ".join(
+            f"кадр {s['n']} — {keyframes.LABELS[s['status']]}" + (f" ({s['note']})" if s["note"] else "")
+            for s in states)
+    if post.status not in ("storyboard", "failed"):
+        return f"Раскадровку #{post.id} сейчас нельзя менять (статус «{STATUS_LABELS.get(post.status, post.status)}»)."
+    if action == "reject":
+        try:
+            key = keyframes.reject(script, keys, scene, str(args.get("note", "")))
+        except ValueError as e:
+            return f"Не изменено: {e}."
+        frame_path(post, key).unlink(missing_ok=True)
+    else:
+        keyframes.approve(script, keys, drawn, None if action == "approve_all" else [scene])
+    post.script = json.dumps(script, ensure_ascii=False)
+    await session.commit()
+    if action == "approve":
+        return f"Кадр {scene} одобрен. " + await _review_keyframes(session, {**args, "action": "status"})
+    claimed, kind = await start_shooting(session, post.id)
+    if claimed is None:
+        return "Серия уже в работе."
+    return step_message(claimed, kind, await step_cost(session, claimed, kind))

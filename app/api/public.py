@@ -12,7 +12,7 @@ from app.db import get_session
 from app.models import ChannelPost, Product
 from app.services.post_card import post_card
 from app.services.reel_video import ReelError, reel_video
-from app.services.series_video import episode_path
+from app.services.series_video import episode_path, frame_path
 from app.services.music import music_file
 from app.services.studio import portrait_path
 from app.services.story_image import story_image
@@ -153,3 +153,14 @@ async def music_track(track_id: int) -> FileResponse:
     if path is None:
         raise HTTPException(status_code=404)
     return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@router.get("/media/episodes/{post_id}/frames/{key}.jpg")
+async def episode_frame(post_id: int, key: str = Path(pattern=r"^[0-9a-f]{12}$"),
+                        session: AsyncSession = Depends(get_session)) -> FileResponse:
+    """Ключевой кадр раскадровки серии — для одобрения во вкладке AI Studio."""
+    post = await session.get(ChannelPost, post_id)
+    path = frame_path(post, key) if post and post.kind == "episode" else None
+    if path is None or not path.exists():
+        raise HTTPException(status_code=404)
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})

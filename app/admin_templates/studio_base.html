@@ -2,7 +2,8 @@
 {% block content_header %}<h2 class="page-title">🎬 AI Studio · «Своя в городе»</h2>{% endblock %}
 {% block content %}
 {% if refresh %}<meta http-equiv="refresh" content="{{ refresh }}">{% endif %}
-{% set badges = {"generating": "bg-secondary-lt", "script_ready": "bg-purple-lt", "shooting": "bg-orange-lt",
+{% set badges = {"generating": "bg-secondary-lt", "script_ready": "bg-purple-lt", "keyframes": "bg-orange-lt",
+                 "storyboard": "bg-cyan-lt", "shooting": "bg-orange-lt",
                  "draft": "bg-yellow-lt", "scheduled": "bg-blue-lt", "publishing": "bg-blue-lt",
                  "published": "bg-green-lt", "failed": "bg-red-lt"} %}
 {# Контейнер SQLAdmin — row-deck: он делает колонку flex-строкой, поэтому внутри нужен блок на всю ширину #}

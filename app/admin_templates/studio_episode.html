@@ -34,6 +34,48 @@
       </div>
     </div>
 
+    {% if board and any_drawn %}
+    <div class="card mb-3">
+      <div class="card-header d-flex justify-content-between align-items-center">
+        <h3 class="card-title">🖼 Раскадровка — кадры до оживления</h3>
+        {% if post.status == "storyboard" and not (board | selectattr("image", "none") | list) %}
+        <form method="POST" onsubmit="return confirm('Одобрить все кадры и оживить их (платно)?')">
+          <input type="hidden" name="action" value="kf_approve_all">
+          <button class="btn btn-success btn-sm">✅ Одобрить все и оживить</button>
+        </form>
+        {% endif %}
+      </div>
+      <div class="card-body">
+        <div class="row g-3">
+          {% for k in board %}
+          <div class="col-6 col-md-4 col-xl-3">
+            <div class="border rounded p-2 h-100 {% if k.status == 'approved' %}border-success{% elif k.status == 'rejected' %}border-warning{% endif %}">
+              {% if k.image %}<img src="{{ k.image }}" class="w-100 rounded mb-2" style="aspect-ratio: 9/16; object-fit: cover" alt="Кадр {{ k.n }}">
+              {% else %}<div class="bg-secondary-lt rounded mb-2 d-flex align-items-center justify-content-center" style="aspect-ratio: 9/16">не нарисован</div>{% endif %}
+              <div class="fw-bold">Сцена {{ k.n }} · <span class="small {% if k.status == 'approved' %}text-success{% elif k.status == 'rejected' %}text-warning{% else %}text-secondary{% endif %}">{{ k.label }}</span></div>
+              <div class="small text-secondary">оценка ~${{ "%.2f"|format(k.estimate) }} · потрачено ${{ "%.2f"|format(k.spent) }}</div>
+              {% if k.note %}<div class="small">✏️ {{ k.note }}</div>{% endif %}
+              {% if post.status in ("storyboard", "failed") and k.image %}
+              <div class="d-flex gap-1 mt-2">
+                {% if k.status != "approved" %}
+                <form method="POST"><input type="hidden" name="action" value="kf_approve"><input type="hidden" name="scene" value="{{ k.n }}">
+                  <button class="btn btn-sm btn-outline-success">✅</button></form>
+                {% endif %}
+                <form method="POST" class="d-flex gap-1 flex-fill"><input type="hidden" name="action" value="kf_reject"><input type="hidden" name="scene" value="{{ k.n }}">
+                  <input class="form-control form-control-sm" name="note" placeholder="что исправить">
+                  <button class="btn btn-sm btn-outline-warning">🔁</button></form>
+              </div>
+              {% endif %}
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+        {% if spend.total %}<div class="text-secondary small mt-2">Реально потрачено на серию: ${{ "%.2f"|format(spend.total) }}
+          (кадры {{ "%.2f"|format(spend.frames or 0) }}, видео {{ "%.2f"|format(spend.video or 0) }}, портреты {{ "%.2f"|format(spend.portraits or 0) }}, музыка {{ "%.2f"|format(spend.music or 0) }})</div>{% endif %}
+      </div>
+    </div>
+    {% endif %}
+
     {% if scenes %}
     <form method="POST">
       <input type="hidden" name="action" value="save">
@@ -176,15 +218,18 @@
         </form>
         {% endif %}
         {% if can_shoot %}
-        {% set ask = "Снимать серию за ~$" ~ "%.2f"|format(cost.total) ~ "? Деньги спишутся с fal.ai." %}
+        {% set step = "раскадровку (кадры)" if next_step == "frames" else "оживление одобренных кадров" %}
+        {% set ask = "Запустить " ~ step ~ " за ~$" ~ "%.2f"|format(step_cost) ~ "? Деньги спишутся с fal.ai." %}
         {% if blocking and post.status != "failed" %}
           {% set ask = "Продюсер против: замечаний — " ~ blocking|length ~ ". Кадры с ними, скорее всего, выйдут с браком. Всё равно снимать за ~$" ~ "%.2f"|format(cost.total) ~ "?" %}
         {% endif %}
         <form method="POST" onsubmit="return confirm({{ ask|tojson|forceescape }})">
           <input type="hidden" name="action" value="shoot">
           <button class="btn {% if blocking and post.status != 'failed' %}btn-outline-success{% else %}btn-success{% endif %} w-100">
-            🎬 {% if post.status == "failed" %}Доснять{% elif blocking %}Снимать, несмотря на замечания{% else %}Снимать{% endif %}
-            (~${{ "%.2f"|format(cost.total) }})</button>
+            {% if next_step == "frames" %}🖼 {% if any_rejected %}Перерисовать отмеченные кадры{% elif any_drawn %}Дорисовать кадры{% else %}Нарисовать раскадровку{% endif %}
+            {% else %}🎬 {% if post.status == "failed" %}Доснять{% else %}Оживить кадры{% endif %}{% endif %}
+            {% if blocking and next_step == "frames" and not any_drawn %}, несмотря на замечания{% endif %}
+            (~${{ "%.2f"|format(step_cost) }})</button>
         </form>
         {% endif %}
         {% if can_publish %}

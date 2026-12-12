@@ -121,6 +121,10 @@ class _Shoot:
     headroom: float
     report: dict[str, dict[str, Any]] = field(default_factory=dict)
 
+    def spent(self, n: int, kind: str, amount: float) -> None:
+        """Реальные траты на fal.ai (по попыткам, с перерисовками и пересъёмками) — в script["spend"]."""
+        add_spend(self.script, kind, amount, n)
+
     def record(self, n: int) -> dict[str, Any]:
         return self.report.setdefault(str(n), {"frame_redraws": 0, "clip_retakes": 0, "fixed": [], "notes": []})
 
@@ -154,6 +158,16 @@ class _Shoot:
 
     def avoid(self) -> list[str]:
         return list(self.script.get("avoid") or [])
+
+
+def add_spend(script: dict[str, Any], kind: str, amount: float, scene: int | None = None) -> None:
+    """Копит реальные траты серии: по видам (frames, video, portraits, music) и по сценам."""
+    spend = script.setdefault("spend", {})
+    spend[kind] = round(spend.get(kind, 0.0) + amount, 4)
+    spend["total"] = round(spend.get("total", 0.0) + amount, 4)
+    if scene is not None:
+        scenes = spend.setdefault("scenes", {})
+        scenes[str(scene)] = round(scenes.get(str(scene), 0.0) + amount, 4)
 
 
 def _fingerprint(*parts: Any) -> str:
@@ -250,7 +264,8 @@ async def _draw(shoot: _Shoot, scene: dict[str, Any], previous: bytes | None, fi
     return await fal.download(images_out[0]["url"])
 
 
-async def _frame(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any], previous: bytes | None) -> bytes:
+async def _frame(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any], previous: bytes | None,
+                 note: str = "") -> bytes:
     """Кадр сцены из папки серии или новый. QC проверяет лица, вещь, анатомию и надписи; брак перерисовывается
     с подсказкой. Вещь не как на товаре — серия не снимается дальше; прочие замечания — в отчёт владельцу."""
     if path.exists():
@@ -258,7 +273,9 @@ async def _frame(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any], previ
     product = shoot.photos[0] if shoot.wears(scene) and scene.get("shot") not in UNCHECKED_SHOTS else None
     record, verdict, first_problems = shoot.restart(n, "frame"), None, ""
     for attempt in range(FRAME_ATTEMPTS):
-        frame = await _draw(shoot, scene, previous, verdict.fix if verdict else "")
+        # Первая попытка — с пожеланием владельца (если он отклонил прошлый кадр), следующие — с подсказкой QC
+        frame = await _draw(shoot, scene, previous, verdict.fix if verdict else note)
+        shoot.spent(n, "frames", FRAME_PRICE)
         verdict = await qc.check_keyframe(frame, shoot.describe(scene), shoot.portraits(scene), product)
         if verdict.ok:
             break
@@ -276,7 +293,7 @@ async def _frame(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any], previ
     return frame
 
 
-async def _generate_clip(shoot: _Shoot, path: Path, scene: dict[str, Any], frame: bytes, fix: str) -> bytes:
+async def _generate_clip(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any], frame: bytes, fix: str) -> bytes:
     """Один ролик Veo. Отклонённую фильтром сцену снимаем ещё раз без действия."""
     said = ""
     if speaker := shoot.cast.get(scene.get("speaker", "")):
@@ -293,6 +310,7 @@ async def _generate_clip(shoot: _Shoot, path: Path, scene: dict[str, Any], frame
     ]
     negative = ", ".join([VIDEO_NEGATIVE, *shoot.avoid()])
     for attempt, prompt in enumerate(prompts):
+        shoot.spent(n, "video", int(scene.get("duration", 8)) * VIDEO_PRICE_SEC)
         try:
             result = await fal.run(VIDEO_MODEL, {
                 "prompt": prompt, "negative_prompt": negative, "image_url": fal.data_uri(frame),
@@ -349,7 +367,7 @@ async def _clip(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any], frame:
     duration = int(scene.get("duration", 8))
     product = shoot.photos[0] if shoot.wears(scene) and scene.get("shot") not in UNCHECKED_SHOTS else None
     record = shoot.restart(n, "clip")
-    clip = await _generate_clip(shoot, path, scene, frame, "")
+    clip = await _generate_clip(shoot, path, n, scene, frame, "")
     if stills := await _stills(clip, path):
         verdict = await qc.check_clip(stills, shoot.describe(scene), shoot.portraits(scene), product)
         if not verdict.ok:
@@ -359,7 +377,7 @@ async def _clip(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any], frame:
                 # Запас списывается до await — параллельные сцены не потратят его дважды
                 shoot.headroom -= cost
                 record["clip_retakes"] += 1
-                clip = await _generate_clip(shoot, path, scene, frame, verdict.fix)
+                clip = await _generate_clip(shoot, path, n, scene, frame, verdict.fix)
                 retake = await qc.check_clip(await _stills(clip, path), shoot.describe(scene),
                                              shoot.portraits(scene), product)
                 if retake.ok:
@@ -438,44 +456,92 @@ async def _nothing(stage: str) -> None:
     return None
 
 
-async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[str, CastMember],
-                         on_stage: Callable[[str], Awaitable[None]] = _nothing) -> Path:
-    """Снимает серию по сценарию и заменяет ею готовое видео. EpisodeError — не получилось;
-    снятые кадры и ролики остаются в папке серии для повторной попытки. Отчёт QC дописывается в script["qc"]
-    (и при сбое — по уже снятым сценам)."""
-    product, scenes = post.product, script.get("scenes") or []
-    if not scenes or product is None or not product.wb_article:
+def _shoot_for(script: dict[str, Any], cast: dict[str, CastMember], photos: list[bytes]) -> _Shoot:
+    return _Shoot(script=script, cast=cast, photos=photos,
+                  headroom=max(0.0, get_settings().studio_budget_usd - shoot_price(script)),
+                  # Отчёт по сценам, снятым в прошлый раз (досъёмка), сохраняется
+                  report=dict(script.get("qc") or {}))
+
+
+def frame_keys(script: dict[str, Any], cast: dict[str, CastMember]) -> list[str]:
+    """Отпечатки ключевых кадров сцен: кадр и его одобрение действительны, пока отпечаток тот же."""
+    scenes = script.get("scenes") or []
+    if not scenes:
+        return []
+    shoot = _shoot_for(script, cast, [])
+    first = _frame_key(shoot, scenes[0], "")
+    return [first] + [_frame_key(shoot, s, first) for s in scenes[1:]]
+
+
+def frame_path(post: ChannelPost, key: str) -> Path:
+    return parts_dir(post) / f"frame-{key}.jpg"
+
+
+async def _product_photos(post: ChannelPost, script: dict[str, Any]) -> list[bytes]:
+    product = post.product
+    if not script.get("scenes") or product is None or not product.wb_article:
         raise EpisodeError("Нет сценария или товара с артикулом WB")
     photos = await product_photos(product.wb_article, PRODUCT_PHOTOS)
     if not photos:
         raise EpisodeError("Не удалось скачать фото товара с Wildberries")
-    folder = parts_dir(post)
-    folder.mkdir(parents=True, exist_ok=True)
-    shoot = _Shoot(script=script, cast=cast, photos=photos,
-                   headroom=max(0.0, get_settings().studio_budget_usd - shoot_price(script)),
-                   # Отчёт по сценам, снятым в прошлый раз (досъёмка), сохраняется
-                   report=dict(script.get("qc") or {}))
+    return photos
+
+
+def _trim_report(script: dict[str, Any], shoot: _Shoot) -> None:
+    """Отчёт QC — только по сценам этого сценария."""
+    count = len(script.get("scenes") or [])
+    script["qc"] = {k: v for k, v in shoot.report.items() if k.isdigit() and int(k) <= count}
+
+
+async def draw_keyframes(post: ChannelPost, script: dict[str, Any], cast: dict[str, CastMember],
+                         notes: dict[str, str] | None = None,
+                         on_stage: Callable[[str], Awaitable[None]] = _nothing) -> list[Path]:
+    """Рисует ключевые кадры сцен, которых ещё нет (готовые берутся из папки серии), с проверкой QC.
+    notes — пожелания владельца к перерисовке: отпечаток кадра → текст. Видео не снимается — это отдельный шаг
+    после одобрения раскадровки (render_episode). Возвращает пути кадров по сценам."""
+    photos = await _product_photos(post, script)
+    scenes = script["scenes"]
+    parts_dir(post).mkdir(parents=True, exist_ok=True)
+    shoot = _shoot_for(script, cast, photos)
     script["qc"] = shoot.report
-    first_key = _frame_key(shoot, scenes[0], "")
-    frame_keys = [first_key] + [_frame_key(shoot, s, first_key) for s in scenes[1:]]
-    frame_paths = [folder / f"frame-{k}.jpg" for k in frame_keys]
-    clip_paths = [folder / f"clip-{_clip_key(shoot, s, k)}.mp4" for s, k in zip(scenes, frame_keys)]
+    keys = frame_keys(script, cast)
+    paths = [frame_path(post, k) for k in keys]
+    notes = notes or {}
     await on_stage("frames")
     try:
         # Первый кадр задаёт образ серии — остальные рисуются с оглядкой на него
-        first = await _frame(shoot, frame_paths[0], 1, scenes[0], None)
+        first = await _frame(shoot, paths[0], 1, scenes[0], None, notes.get(keys[0], ""))
     except fal.FalError as e:
-        logger.exception("Episode %s generation failed", post.id)
+        logger.exception("Episode %s keyframe failed", post.id)
         if e.transient:
             raise
         raise EpisodeError(_friendly(e)) from e
-    # return_exceptions: остальные кадры и ролики дорисуются и сохранятся, даже если один упал, — «Доснять»
-    # не заплатит за них второй раз
+    # return_exceptions: остальные кадры дорисуются и сохранятся, даже если один упал, — повтор не заплатит за них
     rest = await asyncio.gather(*(
-        _frame(shoot, frame_paths[i], i + 1, s, first) for i, s in enumerate(scenes) if i
+        _frame(shoot, paths[i], i + 1, s, first, notes.get(keys[i], "")) for i, s in enumerate(scenes) if i
     ), return_exceptions=True)
     _raise_first_error(post, rest)
-    frames = [first, *rest]
+    _trim_report(script, shoot)
+    return paths
+
+
+async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[str, CastMember],
+                         on_stage: Callable[[str], Awaitable[None]] = _nothing) -> Path:
+    """Оживляет одобренные ключевые кадры (Veo), склеивает серию и заменяет ею готовое видео. Кадры здесь
+    не рисуются: нет кадра сцены — EpisodeError (сначала раскадровка и её одобрение). Снятые ролики остаются
+    в папке серии для повторной попытки. Отчёт QC дописывается в script["qc"]."""
+    product, scenes = post.product, script.get("scenes") or []
+    photos = await _product_photos(post, script)
+    folder = parts_dir(post)
+    folder.mkdir(parents=True, exist_ok=True)
+    shoot = _shoot_for(script, cast, photos)
+    script["qc"] = shoot.report
+    keys = frame_keys(script, cast)
+    frame_paths = [frame_path(post, k) for k in keys]
+    if missing := [n for n, p in enumerate(frame_paths, 1) if not p.exists()]:
+        raise EpisodeError("нет одобренных кадров для сцен " + ", ".join(map(str, missing)) + " — сначала раскадровка")
+    clip_paths = [folder / f"clip-{_clip_key(shoot, s, k)}.mp4" for s, k in zip(scenes, keys)]
+    frames = [p.read_bytes() for p in frame_paths]
     await on_stage("clips")
     clips = await asyncio.gather(
         *(_clip(shoot, p, i + 1, s, f) for i, (p, s, f) in enumerate(zip(clip_paths, scenes, frames))),
@@ -505,6 +571,5 @@ async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[s
     for file in folder.iterdir():
         if file not in keep:
             file.unlink(missing_ok=True)
-    # Отчёт только по сценам этого сценария
-    script["qc"] = {k: v for k, v in shoot.report.items() if k.isdigit() and int(k) <= len(scenes)}
+    _trim_report(script, shoot)
     return output

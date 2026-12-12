@@ -33,7 +33,7 @@ from app.services.broadcasts import utcnow
 logger = logging.getLogger(__name__)
 
 # Сколько попыток у задачи каждого вида (повторяются только временные сбои)
-MAX_ATTEMPTS = {"script": 2, "shoot": 3}
+MAX_ATTEMPTS = {"script": 2, "frames": 3, "shoot": 3}
 BACKOFF_SECONDS = 30  # пауза перед повтором: 30 с, 60 с, 120 с…
 HEARTBEAT_SECONDS = 20
 # Столько без «пульса» — исполнитель считается упавшим, задача продолжится заново
@@ -189,6 +189,7 @@ def default_handlers() -> dict[str, Handler]:
 
     return {
         "script": Handler(channel_posts.run_script_job, channel_posts.fail_script_job, channel_posts.notify_job_retry),
+        "frames": Handler(channel_posts.run_frames_job, channel_posts.fail_shoot_job, channel_posts.notify_job_retry),
         "shoot": Handler(channel_posts.run_shoot_job, channel_posts.fail_shoot_job, channel_posts.notify_job_retry),
     }
 
