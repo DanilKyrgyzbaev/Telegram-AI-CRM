@@ -25,7 +25,7 @@ from app.ai.manager import client
 from app.ai.series import LINE_LIMIT, SERIES_TITLE, episode_number, parse_script, previous_episodes
 from app.config import get_settings
 from app.models import ChannelPost, StudioActor
-from app.services import music, studio
+from app.services import music, shot_recipes, studio
 from app.services.music import MUSIC_PRICE
 from app.services.studio import DURATIONS, FRAME_PRICE, MAX_SCENES, MIN_SCENES, SHOTS, VIDEO_PRICE_SEC
 
@@ -157,6 +157,8 @@ ART_SCHEMA = {
 
 DIRECTOR_PROMPT = f"""Ты — режиссёр и оператор реалистичного вертикального сериала (9:16) для Reels.
 Сюжет и реплики не меняй — реши, как снять каждую сцену сценария (в том же порядке, столько же сцен):
+- recipe — проверенный тип кадра из каталога (ниже): его назначение должно совпадать с ролью сцены в серии;
+  длительность бери из допустимых для рецепта. Если ни один не подходит — пустая строка.
 - shot — план: {", ".join(SHOTS)}. Чередуй планы; первая сцена — самый цепляющий кадр.
   Наша вещь должна читаться: хотя бы в одной сцене с героем, который её носит, план wide или medium
   (на close_up и insert вещи не видно).
@@ -167,6 +169,8 @@ DIRECTOR_PROMPT = f"""Ты — режиссёр и оператор реалис
   длиннее — 8 с; паузы и действие добавляют время.
 Бюджет: секунда видео ${VIDEO_PRICE_SEC:.2f}, кадр сцены ${FRAME_PRICE:.2f}; вся серия — не дороже ${{budget}}
 и не длиннее {{seconds}} с. Лучше короткие динамичные сцены, чем длинные.
+Каталог рецептов (id: назначение):
+{{recipes}}
 Музыка (music) — тихий фон под репликами на всю серию:
 - track_id — номер подходящего по настроению трека из библиотеки (ниже), mood — настроение по-русски;
 - если в библиотеке ничего не подходит — track_id 0 и generate_prompt: какую музыку сочинить, по-английски
@@ -178,13 +182,14 @@ DIRECTION_SCHEMA = {
     "properties": {"scenes": {"type": "array", "items": {
         "type": "object",
         "properties": {
+            "recipe": {"type": "string", "enum": ["", *shot_recipes.REGISTRY]},
             "shot": {"type": "string", "enum": list(SHOTS)},
             "camera": {"type": "string"},
             "lighting": {"type": "string"},
             "location": {"type": "string"},
             "duration": {"type": "string", "enum": [str(d) for d in DURATIONS]},
         },
-        "required": ["shot", "camera", "lighting", "location", "duration"],
+        "required": ["recipe", "shot", "camera", "lighting", "location", "duration"],
         "additionalProperties": False,
     }}, "music": {
         "type": "object",
@@ -196,7 +201,7 @@ DIRECTION_SCHEMA = {
     "required": ["scenes", "music"],
     "additionalProperties": False,
 }
-DIRECTION_FIELDS = ("shot", "camera", "lighting", "location", "duration")
+DIRECTION_FIELDS = ("recipe", "shot", "camera", "lighting", "location", "duration")
 
 PRODUCER_PROMPT = f"""Ты — продюсер сериала «{SERIES_TITLE}». Оцени сценарий серии ДО платной съёмки, строго, как для
 Reels, где решают первые 2 секунды. Критерии:
@@ -365,7 +370,8 @@ async def _director(brief: _Brief, story: dict[str, Any], cast: list[StudioActor
         prompt += f"\n\nОбраз серии от арт-директора (свет и цвет держи в нём): {art['look']}"
     if notes:
         prompt += f"\n\nПродюсер просит исправить в съёмке:\n{notes}"
-    system = DIRECTOR_PROMPT.format(budget=f"{settings.studio_budget_usd:.2f}", seconds=settings.studio_max_seconds)
+    system = DIRECTOR_PROMPT.format(budget=f"{settings.studio_budget_usd:.2f}", seconds=settings.studio_max_seconds,
+                                    recipes=shot_recipes.catalog_text(story.get("format", "series")))
     return await _ask("director", system, prompt, DIRECTION_SCHEMA, max_tokens=4096)
 
 
