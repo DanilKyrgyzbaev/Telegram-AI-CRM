@@ -6,8 +6,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.models import ChannelPost, Product
 from app.services.broadcasts import format_local, utcnow
-from app.services.channel_posts import describe, publish_and_report, start_generation
+from app.services.channel_posts import (
+    describe, publish_and_report, restart_episode_script, start_generation, start_shooting,
+)
 from app.services.content_plan import create_daily_drafts, products_by_freshness
+from app.services import studio
 from app.services.series_video import delete_episode_files
 
 router = Router()
@@ -62,7 +65,8 @@ async def reel_command(message: Message, command: CommandObject, session: AsyncS
 @router.message(Command("series"))
 async def series_command(message: Message, command: CommandObject, session: AsyncSession) -> None:
     # /series — следующая серия AI-сериала с товаром, о котором дольше всего не писали; /series 12 — с товаром #12;
-    # /series <пожелание> — с пожеланием к сюжету. Видео платное (~$4), публикуется только после одобрения
+    # /series <пожелание> — с пожеланием к сюжету. Сначала агенты пишут сценарий (почти бесплатно) — он приходит
+    # на одобрение; платная съёмка (~$4) — только по кнопке «Снимать», публикация — только после просмотра видео
     if not get_settings().series_enabled:
         await message.answer("AI-сериал выключен: в .env не указан FAL_KEY.")
         return
@@ -84,8 +88,8 @@ async def series_command(message: Message, command: CommandObject, session: Asyn
     session.add(post)
     await session.commit()
     await message.answer(
-        f"🎞 Снимаю серию #{post.id} с «{product.name}»: сценарий, кадры и видео со звуком — 3–5 минут, около $4.\n"
-        "Пришлю сюда видео — опубликуете кнопкой."
+        f"🎞 Студия пишет серию #{post.id} с «{product.name}»: шоураннер, режиссёр и продюсер — 1–3 минуты.\n"
+        "Пришлю сценарий на одобрение; снимать (платно) начнём только по кнопке «Снимать»."
     )
     start_generation(post.id)
 
@@ -121,6 +125,14 @@ async def post_publish(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("post:rewrite:"))
 async def post_rewrite(callback: CallbackQuery, session: AsyncSession) -> None:
     post = await session.get(ChannelPost, int(callback.data.rsplit(":", 1)[1]))
+    if post is not None and post.kind == "episode":
+        if not await restart_episode_script(session, post):
+            await callback.answer("Эту серию сейчас нельзя переписать.", show_alert=True)
+            return
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.answer("Пишу другой сюжет…")
+        await callback.message.answer(f"🎞 Студия пишет другой сюжет серии #{post.id} — пришлю сценарий через 1–3 минуты.")
+        return
     if post is None or post.status not in ("draft", "failed") or post.kind == "ad":
         await callback.answer("Этот пост уже нельзя переписать.", show_alert=True)
         return
@@ -128,30 +140,38 @@ async def post_rewrite(callback: CallbackQuery, session: AsyncSession) -> None:
     await session.commit()
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer("Пишу новый вариант…")
-    if post.kind == "episode":
-        await callback.message.answer(f"🎞 Переснимаю серию #{post.id}: новый сценарий и видео — 3–5 минут, около $4.")
     start_generation(post.id)
+
+
+@router.callback_query(F.data.startswith("post:shoot:"))
+async def post_shoot(callback: CallbackQuery, session: AsyncSession) -> None:
+    # Админ одобрил сценарий — платная съёмка. Двойное нажатие не запустит её дважды
+    post = await start_shooting(session, int(callback.data.rsplit(":", 1)[1]))
+    if post is None:
+        await callback.answer("Эту серию уже снимают или сценарий изменился.", show_alert=True)
+        return
+    cost = await studio.shoot_cost(session, post)
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.answer("Снимаю…")
+    await callback.message.answer(f"🎬 Снимаю серию #{post.id} (~${cost:.2f}) — пришлю видео через 3–8 минут.")
 
 
 @router.callback_query(F.data.startswith("post:retry:"))
 async def post_retry(callback: CallbackQuery, session: AsyncSession) -> None:
     # Серия не досняла сцены: снимаем только недостающие по тому же сценарию
-    post = await session.get(ChannelPost, int(callback.data.rsplit(":", 1)[1]))
-    if post is None or post.kind != "episode" or post.status not in ("draft", "failed"):
+    post = await start_shooting(session, int(callback.data.rsplit(":", 1)[1]))
+    if post is None:
         await callback.answer("Эту серию уже нельзя доснять.", show_alert=True)
         return
-    post.status = "generating"
-    await session.commit()
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer("Доснимаю…")
     await callback.message.answer(f"🎞 Доснимаю серию #{post.id} — пришлю видео через 2–4 минуты.")
-    start_generation(post.id, retry=True)
 
 
 @router.callback_query(F.data.startswith("post:delete:"))
 async def post_delete(callback: CallbackQuery, session: AsyncSession) -> None:
     post = await session.get(ChannelPost, int(callback.data.rsplit(":", 1)[1]))
-    if post is not None and post.status in ("draft", "failed"):
+    if post is not None and post.status in ("draft", "failed", "script_ready"):
         if post.kind in ("episode", "ad"):
             delete_episode_files(post)
         await session.delete(post)

@@ -16,6 +16,7 @@ from sqlalchemy import select, update
 from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
 
+from app.admin_studio import StudioView
 from app.ai.catalog import product_draft
 from app.ai.photo_picker import pick_site_photo
 from app.ai.seo import write_category_text, write_product_text
@@ -531,6 +532,9 @@ class ChannelPostAdmin(ModelView, model=ChannelPost):
         data["text"] = (data.get("text") or "").strip()
         if scheduled_at := data.get("scheduled_at"):
             data["scheduled_at"] = scheduled_at.replace(tzinfo=local_tz()).astimezone(timezone.utc).replace(tzinfo=None)
+        if model.kind == "episode" and model.status in ("script_ready", "shooting"):
+            # Серия идёт своим путём (сценарий → одобрение → съёмка): правка подписи статус не меняет
+            return
         if not data["text"]:
             model.status = "generating"
         else:
@@ -650,7 +654,7 @@ def setup_admin(app: FastAPI) -> None:
     )
     for view in (
         ClientAdmin, MessageAdmin, PurchaseAdmin, ProductAdmin, AddFromWbView,
-        DiscountAdmin, CampaignAdmin, BroadcastAdmin, ChannelPostAdmin, ContentPlanView, SubscriberAdmin,
+        DiscountAdmin, CampaignAdmin, BroadcastAdmin, ChannelPostAdmin, ContentPlanView, StudioView, SubscriberAdmin,
         CategoryTextAdmin,
     ):
         admin.add_view(view)

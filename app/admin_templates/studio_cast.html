@@ -1,0 +1,78 @@
+{% extends "studio_base.html" %}
+{% block studio %}
+<p class="text-secondary">
+  Внешность и голос — по-английски: их читает видеомодель. Характер — по-русски: его читает сценарист.
+  Портрет держит лицо одинаковым во всех сериях — загрузите свой или нарисуйте (~${{ "%.2f"|format(portrait_price) }}).
+  Голос Veo озвучивает по описанию: он похожий из серии в серию, но не идентичный.
+</p>
+<div class="row g-3">
+  {% for a in actors %}
+  <div class="col-md-6 col-xl-4">
+    <form method="POST" enctype="multipart/form-data" class="card h-100 {% if not a.is_active %}opacity-50{% endif %}">
+      <input type="hidden" name="slug" value="{{ a.slug }}">
+      <div class="card-body">
+        <div class="d-flex gap-3 mb-3">
+          {% set url = portrait(a) %}
+          {% if url %}
+            <img src="{{ url }}" alt="{{ a.name }}" class="rounded" style="width: 96px; height: 128px; object-fit: cover">
+          {% else %}
+            <div class="rounded bg-secondary-lt d-flex align-items-center justify-content-center text-center small"
+                 style="width: 96px; height: 128px">портрета нет</div>
+          {% endif %}
+          <div class="flex-fill">
+            <input class="form-control fw-bold mb-1" name="name" value="{{ a.name }}">
+            <div class="text-secondary small mb-1">{{ a.slug }}{% if a.created_by == "ai" %} · придумал кастинг{% endif %}</div>
+            <select class="form-select form-select-sm mb-1" name="role">
+              <option value="main" {% if a.role == "main" %}selected{% endif %}>главный</option>
+              <option value="secondary" {% if a.role == "secondary" %}selected{% endif %}>второстепенный</option>
+            </select>
+            <label class="form-check form-switch m-0">
+              <input class="form-check-input" type="checkbox" name="is_active" {% if a.is_active %}checked{% endif %}>
+              <span class="form-check-label small">в сериале</span>
+            </label>
+          </div>
+        </div>
+        <label class="form-label">Внешность</label>
+        <textarea class="form-control mb-2" name="appearance" rows="3">{{ a.appearance }}</textarea>
+        <label class="form-label">Характер</label>
+        <textarea class="form-control mb-2" name="personality" rows="2">{{ a.personality }}</textarea>
+        <label class="form-label">Голос</label>
+        <input class="form-control mb-2" name="voice" value="{{ a.voice }}">
+        <label class="form-label">Загрузить портрет</label>
+        <input class="form-control mb-2" type="file" name="portrait" accept="image/*">
+      </div>
+      <div class="card-footer d-flex gap-2">
+        <button class="btn btn-primary" name="action" value="save">💾 Сохранить</button>
+        <button class="btn btn-outline-secondary" name="action" value="draw"
+                onclick="return confirm('Нарисовать новый портрет {{ a.name }} за ~${{ '%.2f'|format(portrait_price) }}? Лицо изменится во всех следующих сериях.')">
+          🖼 Нарисовать портрет</button>
+      </div>
+    </form>
+  </div>
+  {% endfor %}
+
+  <div class="col-md-6 col-xl-4">
+    <form method="POST" enctype="multipart/form-data" class="card h-100 border-dashed">
+      <input type="hidden" name="action" value="new">
+      <div class="card-header"><h3 class="card-title">➕ Новый актёр</h3></div>
+      <div class="card-body">
+        <div class="row g-2 mb-2">
+          <div class="col-6"><input class="form-control" name="name" placeholder="Имя" required></div>
+          <div class="col-6"><input class="form-control" name="slug" placeholder="slug латиницей" pattern="[a-zA-Z0-9_ -]+" required></div>
+        </div>
+        <select class="form-select mb-2" name="role">
+          <option value="secondary">второстепенный</option>
+          <option value="main">главный</option>
+        </select>
+        <textarea class="form-control mb-2" name="appearance" rows="3" required
+                  placeholder="Внешность по-английски: a 30-year-old man with curly red hair…"></textarea>
+        <textarea class="form-control mb-2" name="personality" rows="2" placeholder="Характер и роль в сюжете"></textarea>
+        <input class="form-control mb-2" name="voice" placeholder="Голос по-английски: young man, soft tenor…">
+        <label class="form-label">Портрет (необязательно — иначе нарисуется перед первой съёмкой)</label>
+        <input class="form-control" type="file" name="portrait" accept="image/*">
+      </div>
+      <div class="card-footer"><button class="btn btn-primary">Добавить</button></div>
+    </form>
+  </div>
+</div>
+{% endblock %}

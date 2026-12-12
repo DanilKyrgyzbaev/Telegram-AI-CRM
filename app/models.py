@@ -182,6 +182,7 @@ class ChannelPost(Base):
     # Серия AI-сериала (kind="episode"): сценарий в JSON — номер, сцены, реплики (app/ai/series.py)
     script: Mapped[str] = mapped_column(Text, default="", server_default="")
     # generating → draft → scheduled → publishing → published | failed
+    # Серия: generating (агенты пишут) → script_ready (сценарий ждёт одобрения) → shooting (снимается) → draft → …
     status: Mapped[str] = mapped_column(String(16), default="draft", index=True)
     # Время публикации в UTC; заполняется, когда пост поставлен в очередь
     scheduled_at: Mapped[datetime | None] = mapped_column(index=True)
@@ -199,6 +200,34 @@ class ChannelPost(Base):
 
     def __str__(self) -> str:
         return f"Пост #{self.id}"
+
+
+class StudioActor(Base):
+    """Актёр AI-студии: постоянный герой сериала. Одна внешность, характер и голос из серии в серию."""
+
+    __tablename__ = "studio_actors"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # Латиницей (anya, max): так герой назван в сценарии
+    slug: Mapped[str] = mapped_column(String(32), unique=True)
+    name: Mapped[str] = mapped_column(String(64))  # имя по-русски
+    # main — главный герой, secondary — второстепенный (их заводит кастинг-агент)
+    role: Mapped[str] = mapped_column(String(16), default="secondary", server_default="secondary")
+    # Внешность по-английски — для модели, которая рисует кадры
+    appearance: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # Характер и история по-русски — для сценариста
+    personality: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # Голос по-английски (тембр, манера) — видеомодель озвучивает реплики по этому описанию
+    voice: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # Когда сохранён портрет (var/media/cast/<slug>.jpg); пусто — портрета нет, нарисуется перед съёмкой
+    portrait_at: Mapped[datetime | None]
+    is_active: Mapped[bool] = mapped_column(default=True, server_default=true())
+    # owner — завёл владелец, ai — придумал кастинг-агент
+    created_by: Mapped[str] = mapped_column(String(8), default="owner", server_default="owner")
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+    def __str__(self) -> str:
+        return self.name
 
 
 class AppSetting(Base):

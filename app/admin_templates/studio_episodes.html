@@ -1,0 +1,54 @@
+{% extends "studio_base.html" %}
+{% block studio %}
+<div class="card mb-3">
+  <div class="card-header"><h3 class="card-title">➕ Новая серия</h3></div>
+  <div class="card-body">
+    <p class="text-secondary mb-3">
+      Шоураннер, кастинг, режиссёр и продюсер напишут сценарий (1–3 минуты, почти бесплатно).
+      Снимать (платно) — только когда вы одобрите сценарий.
+    </p>
+    <form method="POST" class="row g-2 align-items-end">
+      <input type="hidden" name="action" value="new">
+      <div class="col-md-4">
+        <label class="form-label">Товар, который носит герой</label>
+        <select class="form-select" name="product_id" required>
+          {% for p in products %}<option value="{{ p.id }}">#{{ p.id }} {{ p.name }}</option>{% endfor %}
+        </select>
+      </div>
+      <div class="col-md-6">
+        <label class="form-label">Пожелание к сюжету (необязательно)</label>
+        <input class="form-control" name="wish" placeholder="например: Аня идёт на свидание с Максом">
+      </div>
+      <div class="col-md-2"><button class="btn btn-primary w-100" type="submit">Написать сценарий</button></div>
+    </form>
+  </div>
+</div>
+
+<div class="card">
+  <div class="table-responsive">
+    <table class="table table-vcenter card-table">
+      <thead><tr><th>#</th><th>Серия</th><th>Статус</th><th>Оценка</th><th>Длина · цена</th><th>Товар</th><th>Создана</th></tr></thead>
+      <tbody>
+      {% for row in rows %}
+        <tr>
+          <td><a href="/admin/studio?tab=episode&id={{ row.post.id }}">#{{ row.post.id }}</a></td>
+          <td>
+            <a href="/admin/studio?tab=episode&id={{ row.post.id }}">
+              {% if row.script.number %}Серия {{ row.script.number }} · {% endif %}«{{ row.script.title or "сценарий пишется…" }}»
+            </a>
+            {% if row.script.logline %}<div class="text-secondary small">{{ row.script.logline }}</div>{% endif %}
+          </td>
+          <td><span class="badge {{ badges.get(row.post.status, '') }}">{{ status_labels.get(row.post.status, row.post.status) }}</span></td>
+          <td>{% if row.score %}{{ row.score }}/10{% else %}—{% endif %}</td>
+          <td>{% if row.cost is not none %}{{ row.seconds }} с · ~${{ "%.2f"|format(row.cost) }}{% else %}—{% endif %}</td>
+          <td class="small">{{ row.post.product.name if row.post.product else "—" }}</td>
+          <td class="text-secondary small">{{ row.created }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="7" class="text-secondary">Серий пока нет — напишите первую выше.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

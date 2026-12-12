@@ -1,7 +1,7 @@
 {% extends "sqladmin/layout.html" %}
 {% block content_header %}<h2 class="page-title">Контент-план</h2>{% endblock %}
 {% block content %}
-{% set badges = {"generating": "bg-secondary-lt", "draft": "bg-yellow-lt", "scheduled": "bg-blue-lt",
+{% set badges = {"generating": "bg-secondary-lt", "script_ready": "bg-purple-lt", "shooting": "bg-secondary-lt", "draft": "bg-yellow-lt", "scheduled": "bg-blue-lt",
                  "publishing": "bg-blue-lt", "published": "bg-green-lt", "failed": "bg-red-lt"} %}
 {# Контейнер SQLAdmin — row-deck: он делает колонку flex-строкой, поэтому внутри нужен блок на всю ширину #}
 <div class="col-12"><div class="w-100">

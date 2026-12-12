@@ -1,0 +1,37 @@
+{% extends "studio_base.html" %}
+{% block studio %}
+<div class="row g-3">
+  <div class="col-lg-6">
+    <div class="card h-100">
+      <div class="card-header"><h3 class="card-title">📖 Библия сериала — для сценариста</h3></div>
+      <div class="card-body">
+        <p class="text-secondary">
+          Суть сериала, тон, сюжетные линии и что уже было. Сценарист читает библию перед каждой серией.
+          После публикации серии студия сама дописывает сюда, что в ней изменилось.
+        </p>
+        <form method="POST">
+          <input type="hidden" name="action" value="save">
+          <textarea class="form-control mb-3" name="text" rows="20">{{ bible }}</textarea>
+          <button class="btn btn-primary" type="submit">💾 Сохранить библию</button>
+        </form>
+      </div>
+    </div>
+  </div>
+  <div class="col-lg-6">
+    <div class="card h-100">
+      <div class="card-header"><h3 class="card-title">🎨 Стиль сериала — для арт-директора</h3></div>
+      <div class="card-body">
+        <p class="text-secondary">
+          Оптика, свет, палитра, Do и Don't. Из него арт-директор делает образ каждой серии, одежду героев
+          и список «избегать» для генераторов. Можно писать по-русски.
+        </p>
+        <form method="POST">
+          <input type="hidden" name="action" value="save_style">
+          <textarea class="form-control mb-3" name="text" rows="20">{{ style }}</textarea>
+          <button class="btn btn-primary" type="submit">💾 Сохранить стиль</button>
+        </form>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

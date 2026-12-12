@@ -1,0 +1,236 @@
+"""Вкладка «AI Studio» в админке: серии сериала, актёры и библия — то же, что умеет студия в Telegram-боте.
+
+Одна страница /admin/studio с разделами (?tab=episodes | episode&id= | cast | bible): у SQLAdmin в меню одна ссылка
+на страницу. Все действия — те же операции, что у кнопок бота и AI-помощника (app/services/studio.py,
+app/services/channel_posts.py), поэтому статусы и проверки везде одинаковые.
+"""
+
+from typing import Any
+from urllib.parse import urlencode
+
+from sqladmin import BaseView, expose
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.datastructures import FormData, UploadFile
+from starlette.requests import Request
+from starlette.responses import RedirectResponse, Response
+
+from app.ai.series import parse_script
+from app.db import SessionLocal
+from app.models import ChannelPost, Product, StudioActor
+from app.services import fal, studio
+from app.services.broadcasts import format_local, utcnow
+from app.services.channel_posts import STATUS_LABELS, restart_episode_script, start_generation, start_shooting
+from app.services.series_video import delete_episode_files, episode_path
+
+TABS = {"episodes": "🎞 Серии", "cast": "🎭 Актёры", "bible": "📖 Библия и стиль"}
+# Пока серия пишется или снимается, страница обновляется сама — видно, когда всё готово
+REFRESH_SECONDS = 10
+# Портрет, который загружает владелец, — не больше (в байтах)
+PORTRAIT_LIMIT = 10 * 1024 * 1024
+
+
+def _url(tab: str, post_id: int | None = None, msg: str = "", err: str = "") -> str:
+    params = {"tab": tab, "id": post_id, "msg": msg, "err": err}
+    return "/admin/studio?" + urlencode({k: v for k, v in params.items() if v})
+
+
+async def _episode(session: AsyncSession, post_id: Any) -> ChannelPost | None:
+    try:
+        post = await session.get(ChannelPost, int(post_id))
+    except (TypeError, ValueError):
+        return None
+    return post if post and post.kind == "episode" else None
+
+
+def _video_url(post: ChannelPost) -> str | None:
+    path = episode_path(post)
+    return f"/media/episodes/{post.id}.mp4?v={int(path.stat().st_mtime)}" if path.exists() else None
+
+
+def _portrait_url(actor: StudioActor) -> str | None:
+    path = studio.portrait_path(actor.slug)
+    return f"/media/cast/{actor.slug}.jpg?v={int(path.stat().st_mtime)}" if path else None
+
+
+class StudioView(BaseView):
+    name = "AI Studio"
+    icon = "fa-solid fa-clapperboard"
+
+    @expose("/studio", methods=["GET", "POST"], identity="studio")
+    async def page(self, request: Request) -> Response:
+        tab = request.query_params.get("tab", "episodes")
+        post_id = request.query_params.get("id")
+        if request.method == "POST":
+            form = await request.form()
+            async with SessionLocal() as session:
+                url = await self._action(session, tab, post_id, form)
+            return RedirectResponse(url, status_code=303)
+
+        context: dict[str, Any] = {
+            "tab": tab, "tabs": TABS, "msg": request.query_params.get("msg", ""),
+            "err": request.query_params.get("err", ""), "status_labels": STATUS_LABELS,
+        }
+        async with SessionLocal() as session:
+            if tab == "episode":
+                post = await _episode(session, post_id)
+                if post is None:
+                    return RedirectResponse(_url("episodes", err="Серия не найдена"), status_code=303)
+                context.update(await self._episode_context(session, post))
+                template = "studio_episode.html"
+            elif tab == "cast":
+                actors = list(await session.scalars(
+                    select(StudioActor).order_by(StudioActor.is_active.desc(), StudioActor.role, StudioActor.id)
+                ))
+                context.update(actors=actors, portrait=_portrait_url, portrait_price=studio.PORTRAIT_PRICE)
+                template = "studio_cast.html"
+            elif tab == "bible":
+                context["bible"] = await studio.get_bible(session)
+                context["style"] = await studio.get_style(session)
+                template = "studio_bible.html"
+            else:
+                context.update(await self._episodes_context(session))
+                context["tab"], template = "episodes", "studio_episodes.html"
+        return await self.templates.TemplateResponse(request, template, context)
+
+    # ── Данные для страниц ──────────────────────────────────────────────
+
+    async def _episodes_context(self, session: AsyncSession) -> dict[str, Any]:
+        posts = list(await session.scalars(
+            select(ChannelPost).where(ChannelPost.kind == "episode").order_by(ChannelPost.id.desc()).limit(50)
+        ))
+        rows = []
+        for post in posts:
+            script = parse_script(post)
+            rows.append({
+                "post": post, "script": script, "score": (script.get("critic") or {}).get("score"),
+                "cost": await studio.shoot_cost(session, post) if script.get("scenes") else None,
+                "seconds": studio.total_seconds(script),
+                "created": format_local(post.created_at, "%d.%m %H:%M"),
+            })
+        products = list(await session.scalars(
+            select(Product).where(Product.is_active, Product.wb_article.is_not(None)).order_by(Product.name)
+        ))
+        busy = any(p.status in ("generating", "shooting") for p in posts)
+        return {"rows": rows, "products": products, "refresh": REFRESH_SECONDS if busy else 0}
+
+    async def _episode_context(self, session: AsyncSession, post: ChannelPost) -> dict[str, Any]:
+        script = parse_script(post)
+        actors = list(await session.scalars(select(StudioActor).order_by(StudioActor.role, StudioActor.id)))
+        missing = await studio.missing_portraits(session, script) if script.get("scenes") else []
+        critic = script.get("critic") or {}
+        return {
+            "post": post, "script": script, "scenes": script.get("scenes") or [], "critic": critic,
+            "blocking": [i["text"] for i in critic.get("issues") or [] if i.get("blocking")]
+            + studio.budget_issues(script, len(missing)),
+            "tips": [i["text"] for i in critic.get("issues") or [] if not i.get("blocking")],
+            "cost": studio.estimate_cost(script, len(missing)), "seconds": studio.total_seconds(script),
+            "missing": missing, "actors": actors, "names": {a.slug: a.name for a in actors},
+            "shots": studio.SHOTS, "shot_labels": studio.SHOT_LABELS, "durations": studio.DURATIONS,
+            "editable": post.status in studio.EDITABLE and bool(script.get("scenes")),
+            "can_shoot": post.status in ("script_ready", "failed") and bool(script.get("scenes")),
+            "can_publish": post.status == "draft" and episode_path(post).exists(),
+            "can_delete": post.status in ("draft", "failed", "script_ready"),
+            "video": _video_url(post), "product": post.product,
+            "costumes": "\n".join(f"{slug}: {outfit}" for slug, outfit in (script.get("costumes") or {}).items()),
+            "avoid": "\n".join(script.get("avoid") or []),
+            "qc": {int(n): r for n, r in (script.get("qc") or {}).items()},
+            "refresh": REFRESH_SECONDS if post.status in ("generating", "shooting") else 0,
+        }
+
+    # ── Действия ────────────────────────────────────────────────────────
+
+    async def _action(self, session: AsyncSession, tab: str, post_id: Any, form: FormData) -> str:
+        action = str(form.get("action", ""))
+        if tab == "episodes" and action == "new":
+            return await self._new_episode(session, form)
+        if tab == "episode":
+            post = await _episode(session, post_id)
+            if post is None:
+                return _url("episodes", err="Серия не найдена")
+            return await self._episode_action(session, post, action, form)
+        if tab == "cast":
+            return await self._cast_action(session, action, form)
+        if tab == "bible" and action in ("save", "save_style"):
+            text = str(form.get("text", "")).strip()
+            if not text:
+                return _url("bible", err="Текст не может быть пустым")
+            if action == "save":
+                await studio.set_bible(session, text)
+                return _url("bible", msg="Библия сериала сохранена")
+            await studio.set_style(session, text)
+            return _url("bible", msg="Стиль сериала сохранён — арт-директор применит его к следующим сценариям")
+        return _url(tab if tab in TABS else "episodes")
+
+    async def _new_episode(self, session: AsyncSession, form: FormData) -> str:
+        try:
+            product = await session.get(Product, int(str(form.get("product_id"))))
+        except ValueError:
+            product = None
+        if product is None or not product.wb_article:
+            return _url("episodes", err="Выберите товар с артикулом WB")
+        post = ChannelPost(kind="episode", status="generating", product_id=product.id,
+                           topic=str(form.get("wish", "")).strip())
+        session.add(post)
+        await session.commit()
+        start_generation(post.id)
+        return _url("episode", post.id, msg="Агенты пишут сценарий — 1–3 минуты, страница обновится сама")
+
+    async def _episode_action(self, session: AsyncSession, post: ChannelPost, action: str, form: FormData) -> str:
+        if action == "save":
+            edits = [(0, f, str(form[f"ep_{f}"])) for f in studio.EPISODE_FIELDS if f"ep_{f}" in form]
+            for n in range(1, len(parse_script(post).get("scenes") or []) + 1):
+                edits += [(n, f, str(form[f"s{n}_{f}"])) for f in studio.SCENE_FIELDS if f"s{n}_{f}" in form]
+            if errors := await studio.apply_edits(session, post, edits):
+                return _url("episode", post.id, err="Не сохранено: " + "; ".join(errors))
+            return _url("episode", post.id, msg="Сценарий сохранён — снимите серию, когда он готов")
+        if action == "shoot":
+            if await start_shooting(session, post.id) is None:
+                return _url("episode", post.id, err="Серию уже снимают или снимать нечего")
+            return _url("episode", post.id, msg="Съёмка началась — 3–8 минут, видео придёт и в Telegram")
+        if action in ("rewrite", "revise"):
+            request = str(form.get("request", "")).strip() if action == "revise" else ""
+            if action == "revise" and not request:
+                return _url("episode", post.id, err="Напишите, что изменить")
+            if not await restart_episode_script(session, post, request):
+                return _url("episode", post.id, err="Эту серию сейчас нельзя переписать")
+            return _url("episode", post.id, msg="Агенты переписывают сценарий — 1–3 минуты")
+        if action == "publish":
+            if post.status != "draft" or not episode_path(post).exists():
+                return _url("episode", post.id, err="Публикуется только снятая серия")
+            # Публикует планировщик бота в течение 30 секунд; итог придёт в Telegram
+            post.status, post.scheduled_at = "scheduled", utcnow()
+            await session.commit()
+            return _url("episode", post.id, msg="Серия выйдет в канал и Instagram в течение минуты")
+        if action == "delete":
+            if post.status not in ("draft", "failed", "script_ready"):
+                return _url("episode", post.id, err="Эту серию сейчас нельзя удалить")
+            delete_episode_files(post)
+            await session.delete(post)
+            await session.commit()
+            return _url("episodes", msg=f"Серия #{post.id} удалена")
+        return _url("episode", post.id)
+
+    async def _cast_action(self, session: AsyncSession, action: str, form: FormData) -> str:
+        fields = {f: str(form.get(f, "")) for f in studio.ACTOR_FIELDS}
+        actor, message = await studio.upsert_actor(session, str(form.get("slug", "")), fields)
+        if actor is None:
+            return _url("cast", err=message)
+        if action == "save":
+            actor.is_active = form.get("is_active") == "on"
+            await session.commit()
+        portrait = form.get("portrait")
+        if isinstance(portrait, UploadFile) and portrait.filename:
+            data = await portrait.read(PORTRAIT_LIMIT + 1)
+            if len(data) > PORTRAIT_LIMIT:
+                return _url("cast", err="Портрет больше 10 МБ")
+            if error := await studio.save_portrait(session, actor, data):
+                return _url("cast", err=f"Портрет не сохранён: {error}")
+            message = f"{actor.name}: сохранено, портрет загружен."
+        if action == "draw":
+            try:
+                await studio.generate_portrait(session, actor, str(form.get("hint", "")))
+            except fal.FalError as e:
+                return _url("cast", err=f"Портрет не нарисован: {e}")
+            message = f"Новый портрет {actor.name} готов."
+        return _url("cast", msg=message)

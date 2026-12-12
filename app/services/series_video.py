@@ -1,23 +1,30 @@
 """Видео серии AI-сериала: кадры с героями в нашей вещи → ролики со звуком → склейка с финальной карточкой.
 
-1. Кадр каждой сцены рисует Nano Banana Pro по фото товара с WB и портретам героев (одежда как на фото, лица те же).
-2. Veo 3.1 Fast оживляет кадр: 8 секунд, движение, русская реплика и звуки.
-3. ffmpeg склеивает три сцены и карточку товара с ценой (как у Reels).
-Серия стоит около $4 (кадр $0,15, секунда видео $0,15), поэтому:
-- перед видео Claude сверяет вещь на кадре с фото товара — неточный кадр перерисовывается, а не оживляется;
-- готовые кадры и ролики сохраняются в папке серии: при сбое доснимаются только недостающие сцены;
+1. Кадр каждой сцены рисует Nano Banana (модель — settings.studio_image_model) по фото товара с WB и портретам
+   актёров (одежда как на фото, лица те же): план и свет — от режиссёра, образ, костюмы и «избегать» —
+   от арт-директора (app/ai/studio.py).
+2. Veo 3.1 Fast оживляет кадр: 4–8 секунд, движение камеры, русская реплика голосом актёра и звуки.
+3. ffmpeg склеивает сцены и карточку товара с ценой (как у Reels).
+Сцена стоит $0,75–1,35 (кадр ~$0,15, секунда видео $0,15), поэтому:
+- QC (app/ai/qc.py) проверяет кадр до видео — бракованный кадр перерисовывается с подсказкой, а не оживляется;
+  готовый ролик QC смотрит по трём кадрам и при браке переснимает один раз, если это влезает в бюджет серии;
+- готовые кадры и ролики лежат в папке серии под «отпечатком» сцены: после правки сценария или сбоя
+  снимаются только изменённые и недостающие сцены;
 - сцену, которую отклонил фильтр видеомодели, пробуем ещё раз в спокойной версии (без действия).
+Отчёт QC по сценам записывается в сценарий (script["qc"]) — его видит владелец.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from app.ai.series import CHARACTERS, SCENES, check_frame
+from app.ai import qc
 from app.config import get_settings
 from app.models import ChannelPost
 from app.services import fal
@@ -26,19 +33,45 @@ from app.services.wb_images import product_photos
 
 logger = logging.getLogger(__name__)
 
-IMAGE_MODEL = "fal-ai/nano-banana-pro/edit"
 VIDEO_MODEL = "fal-ai/veo3.1/fast/image-to-video"
+# Цены fal.ai в долларах. Кадр и портрет — по самой дорогой модели кадров (Nano Banana Pro), с запасом;
+# секунда видео — Veo 3.1 Fast со звуком, 720p
+FRAME_PRICE = 0.15
+VIDEO_PRICE_SEC = 0.15
+PORTRAIT_PRICE = 0.15
 # Сколько фото товара показать модели: с разных ракурсов она точнее повторяет вещь
 PRODUCT_PHOTOS = 2
-PORTRAITS = Path(__file__).resolve().parent.parent / "assets" / "series"
-# Сколько раз перерисовать кадр, если вещь на нём не совпала с товаром
+# Сколько раз нарисовать кадр, если QC нашёл брак
 FRAME_ATTEMPTS = 2
+# В каких местах ролика (доля длины) QC берёт кадры
+STILL_POINTS = (0.15, 0.5, 0.9)
 
-FRAME_STYLE = ("Photorealistic vertical 9:16 frame from a cinematic short TV series, 35mm lens, soft natural light, "
+FRAME_STYLE = ("Photorealistic vertical 9:16 frame from a cinematic short TV series, 35mm lens, "
                "realistic skin. No text, no captions, no logos, no watermark.")
-VIDEO_STYLE = ("Realistic cinematic short-series style, handheld camera, natural movement. The clothes stay exactly "
+VIDEO_STYLE = ("Realistic cinematic short-series style, natural movement. The clothes stay exactly "
                "as in the image. Speech is in Russian, clear and natural, lips synced. No subtitles, no text on screen, "
                "no background music.")
+VIDEO_NEGATIVE = "subtitles, text, watermark, logo, background music, morphing faces, changing clothes"
+# Планы режиссёра словами для модели. На крупном плане и детали вещь не видна — её там не сверяем с товаром
+SHOT_PROMPTS = {
+    "wide": "wide shot, full bodies and the surroundings visible",
+    "medium": "medium full shot, whole figures visible from head to shoes",
+    "close_up": "close-up on the face and shoulders",
+    "over_shoulder": "over-the-shoulder shot",
+    "insert": "insert detail shot",
+}
+UNCHECKED_SHOTS = ("close_up", "insert")
+
+
+@dataclass
+class CastMember:
+    """Актёр для съёмки: как выглядит, как звучит и его портрет (JPEG) — чтобы лицо не менялось."""
+
+    slug: str
+    name: str
+    appearance: str
+    voice: str
+    portrait: bytes | None
 
 
 class EpisodeError(ReelError):
@@ -57,52 +90,146 @@ def episode_path(post: ChannelPost) -> Path:
 
 
 def parts_dir(post: ChannelPost) -> Path:
-    """Кадры и ролики серии, которая снимается сейчас, и её сценарий (script.json)."""
+    """Снятые кадры и ролики серии: живут до публикации, чтобы правка сценария не оплачивала всё заново."""
     return episodes_dir() / f"{post.id}-parts"
 
 
-def start_parts(post: ChannelPost, script: dict[str, Any]) -> None:
-    """Новый сценарий — новая съёмка: старые кадры и ролики к нему не подходят."""
-    folder = parts_dir(post)
-    shutil.rmtree(folder, ignore_errors=True)
-    folder.mkdir(parents=True)
-    (folder / "script.json").write_text(json.dumps(script, ensure_ascii=False))
+def delete_parts(post: ChannelPost) -> None:
+    shutil.rmtree(parts_dir(post), ignore_errors=True)
 
 
 def delete_episode_files(post: ChannelPost) -> None:
     episode_path(post).unlink(missing_ok=True)
-    shutil.rmtree(parts_dir(post), ignore_errors=True)
+    delete_parts(post)
 
 
-def pending_script(post: ChannelPost) -> dict[str, Any] | None:
-    """Сценарий недоснятой серии — по нему можно доснять недостающие сцены."""
-    path = parts_dir(post) / "script.json"
-    return json.loads(path.read_text()) if path.exists() else None
+def shoot_price(script: dict[str, Any]) -> float:
+    """Цена кадров и видео серии без перерисовок и портретов."""
+    scenes = script.get("scenes") or []
+    return len(scenes) * FRAME_PRICE + sum(int(s.get("duration", 8)) for s in scenes) * VIDEO_PRICE_SEC
 
 
-def _frame_prompt(scene: dict[str, Any], outfit: str, refs: list[str]) -> str:
-    people = "; ".join(CHARACTERS[c][1] for c in scene["characters"])
-    return (
-        f"{FRAME_STYLE}\nScene: {scene['place']}. {scene['action']}\nCharacters: {people}.\n"
-        f"Anya wears: {outfit}. The garment from the product photos must look EXACTLY like in those photos: "
-        "same color, fabric, cut, length and details. If any words here contradict the product photos, "
-        "follow the product photos.\nReference images: " + "; ".join(refs) + "."
-    )
+@dataclass
+class _Shoot:
+    """Всё, что нужно сценам одной съёмки: сценарий, актёры, фото товара, отчёт QC и запас бюджета на пересъёмки."""
+
+    script: dict[str, Any]
+    cast: dict[str, CastMember]
+    photos: list[bytes]
+    # Деньги, которые ещё можно потратить на пересъёмку бракованных роликов, не выходя из бюджета серии
+    headroom: float
+    report: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def record(self, n: int) -> dict[str, Any]:
+        return self.report.setdefault(str(n), {"frame_redraws": 0, "clip_retakes": 0, "fixed": [], "notes": []})
+
+    def restart(self, n: int, what: str) -> dict[str, Any]:
+        """Сцена снимается заново (кадр или ролик) — прошлые замечания QC о нём больше не верны."""
+        record = self.record(n)
+        prefix = "кадр" if what == "frame" else "ролик"
+        record[f"{'frame_redraws' if what == 'frame' else 'clip_retakes'}"] = 0
+        for key in ("fixed", "notes"):
+            record[key] = [t for t in record[key] if not t.startswith(prefix)]
+        return record
+
+    def wears(self, scene: dict[str, Any]) -> bool:
+        """Есть ли в сцене герой, который носит нашу вещь."""
+        return self.script.get("wearer", "") in scene["characters"]
+
+    def others(self, scene: dict[str, Any]) -> dict[str, str]:
+        """Костюмы остальных героев сцены от арт-директора."""
+        costumes = self.script.get("costumes") or {}
+        return {c: costumes[c] for c in scene["characters"] if c in costumes and c != self.script.get("wearer")}
+
+    def portraits(self, scene: dict[str, Any]) -> dict[str, bytes]:
+        return {self.cast[c].name: self.cast[c].portrait for c in scene["characters"]
+                if c in self.cast and self.cast[c].portrait}
+
+    def describe(self, scene: dict[str, Any]) -> str:
+        """Сцена словами для QC."""
+        people = ", ".join(self.cast[c].name for c in scene["characters"] if c in self.cast) or "никого"
+        return (f"план {scene.get('shot', 'medium')}; {scene.get('location') or scene.get('place', '')}; "
+                f"{scene.get('action', '')}; в кадре: {people}")
+
+    def avoid(self) -> list[str]:
+        return list(self.script.get("avoid") or [])
 
 
-async def _draw(scene: dict[str, Any], outfit: str, photos: list[bytes], previous: bytes | None) -> bytes:
-    images = [fal.data_uri(p) for p in photos]
-    refs = [f"image {i + 1} — product photo, use ONLY the clothes, do not copy the person" for i in range(len(photos))]
-    for key in scene["characters"]:
-        portrait = PORTRAITS / f"{key}.jpg"
-        if portrait.exists():
-            images.append(fal.data_uri(portrait.read_bytes()))
-            refs.append(f"image {len(images)} — {CHARACTERS[key][0]}'s face and hair, keep them identical")
+def _fingerprint(*parts: Any) -> str:
+    """Отпечаток сцены: меняется вместе со всем, что влияет на картинку или звук."""
+    return hashlib.sha1(json.dumps(parts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def _portrait_id(member: CastMember | None) -> str:
+    return hashlib.sha1(member.portrait).hexdigest()[:8] if member and member.portrait else ""
+
+
+def _frame_key(shoot: _Shoot, scene: dict[str, Any], first: str) -> str:
+    people = [(c, shoot.cast[c].appearance, _portrait_id(shoot.cast[c])) for c in scene["characters"]
+              if c in shoot.cast]
+    return _fingerprint(get_settings().studio_image_model, scene.get("place"), scene.get("location"),
+                        scene.get("action"), scene.get("shot"), scene.get("lighting"), people,
+                        shoot.script.get("outfit"), shoot.wears(scene), shoot.script.get("look"), shoot.others(scene),
+                        shoot.avoid(), first)
+
+
+def _clip_key(shoot: _Shoot, scene: dict[str, Any], frame_key: str) -> str:
+    speaker = shoot.cast.get(scene.get("speaker", ""))
+    return _fingerprint(frame_key, scene.get("action"), scene.get("camera"), scene.get("line"), scene.get("sound"),
+                        scene.get("duration", 8), speaker.voice if speaker else "", shoot.avoid())
+
+
+def _frame_prompt(shoot: _Shoot, scene: dict[str, Any], refs: list[str], fix: str) -> str:
+    cast, script = shoot.cast, shoot.script
+    people = "; ".join(f"{cast[c].name}: {cast[c].appearance}" for c in scene["characters"] if c in cast)
+    shot = SHOT_PROMPTS.get(scene.get("shot", ""), SHOT_PROMPTS["medium"])
+    lines = [FRAME_STYLE]
+    if script.get("look"):
+        lines.append(f"Look of the episode: {script['look']}")
+    lines += [
+        f"Shot: {shot}. Lighting: {scene.get('lighting') or 'soft natural light'}.",
+        f"Scene: {scene.get('location') or scene.get('place', '')}. {scene.get('action', '')}",
+        f"Characters: {people}.",
+    ]
+    if shoot.wears(scene):
+        lines.append(
+            f"{cast[script['wearer']].name} wears: {script.get('outfit', '')}. The garment from the product photos "
+            "must look EXACTLY like in those photos: same color, fabric, cut, length and details. If any words here "
+            "contradict the product photos, follow the product photos."
+        )
+    for slug, costume in shoot.others(scene).items():
+        lines.append(f"{cast[slug].name} wears: {costume}.")
+    if refs:
+        lines.append("Reference images: " + "; ".join(refs) + ".")
+    if avoid := shoot.avoid():
+        lines.append("Avoid: " + "; ".join(avoid) + ".")
+    if fix:
+        # Подсказка QC после бракованного кадра
+        lines.append(f"Important: {fix}")
+    return "\n".join(lines)
+
+
+async def _draw(shoot: _Shoot, scene: dict[str, Any], previous: bytes | None, fix: str) -> bytes:
+    images, refs = [], []
+    # Фото товара — только если в кадре тот, кто его носит: иначе модель оденет в нашу вещь кого-то другого
+    if shoot.wears(scene):
+        for photo in shoot.photos:
+            images.append(fal.data_uri(photo))
+            refs.append(f"image {len(images)} — product photo, use ONLY the clothes, do not copy the person")
+    for slug in scene["characters"]:
+        member = shoot.cast.get(slug)
+        if member and member.portrait:
+            images.append(fal.data_uri(member.portrait))
+            refs.append(f"image {len(images)} — {member.name}'s face and hair, keep them identical")
     if previous is not None:
         images.append(fal.data_uri(previous))
-        refs.append(f"image {len(images)} — previous shot of this episode: keep Anya's look, outfit and color grading")
-    result = await fal.run(IMAGE_MODEL, {
-        "prompt": _frame_prompt(scene, outfit, refs), "image_urls": images,
+        refs.append(f"image {len(images)} — previous shot of this episode: keep the characters' looks, outfits "
+                    "and color grading")
+    model = get_settings().studio_image_model
+    # Без единого образца (например, в первой сцене один герой без портрета) — рисуем с нуля
+    endpoint, extra = (f"{model}/edit", {"image_urls": images}) if images else (model, {})
+    result = await fal.run(endpoint, {
+        "prompt": _frame_prompt(shoot, scene, refs, fix), **extra,
         "aspect_ratio": "9:16", "resolution": "1K", "output_format": "jpeg", "num_images": 1,
     })
     images_out = result.get("images") or []
@@ -111,47 +238,51 @@ async def _draw(scene: dict[str, Any], outfit: str, photos: list[bytes], previou
     return await fal.download(images_out[0]["url"])
 
 
-async def _frame(folder: Path, i: int, scene: dict[str, Any], outfit: str, photos: list[bytes],
-                 previous: bytes | None) -> bytes:
-    """Кадр сцены из папки серии или новый — с проверкой, что вещь на нём как на фото товара."""
-    path = folder / f"frame{i}.jpg"
+async def _frame(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any], previous: bytes | None) -> bytes:
+    """Кадр сцены из папки серии или новый. QC проверяет лица, вещь, анатомию и надписи; брак перерисовывается
+    с подсказкой. Вещь не как на товаре — серия не снимается дальше; прочие замечания — в отчёт владельцу."""
     if path.exists():
         return path.read_bytes()
-    reason = ""
-    for _ in range(FRAME_ATTEMPTS):
-        frame = await _draw(scene, outfit, photos, previous)
-        # Без Ани в кадре сверять нечего
-        if "anya" not in scene["characters"]:
+    product = shoot.photos[0] if shoot.wears(scene) and scene.get("shot") not in UNCHECKED_SHOTS else None
+    record, verdict, first_problems = shoot.restart(n, "frame"), None, ""
+    for attempt in range(FRAME_ATTEMPTS):
+        frame = await _draw(shoot, scene, previous, verdict.fix if verdict else "")
+        verdict = await qc.check_keyframe(frame, shoot.describe(scene), shoot.portraits(scene), product)
+        if verdict.ok:
             break
-        ok, reason = await check_frame(photos[0], frame)
-        if ok:
-            break
-        logger.warning("Episode frame %s: garment mismatch: %s", path, reason)
-    else:
-        raise EpisodeError(f"на кадре сцены {i + 1} вещь не похожа на товар ({reason})")
+        logger.warning("Episode frame %s rejected by QC: %s", path, verdict.summary())
+        first_problems = first_problems or verdict.summary()
+        if attempt < FRAME_ATTEMPTS - 1:
+            record["frame_redraws"] += 1
+    if not verdict.ok:
+        if verdict.garment:
+            raise EpisodeError(f"на кадре сцены {n} вещь не похожа на товар ({verdict.summary()})")
+        record["notes"].append(f"кадр: {verdict.summary()}")
+    elif first_problems:
+        record["fixed"].append(f"кадр: {first_problems}")
     path.write_bytes(frame)
     return frame
 
 
-def _speaker(scene: dict[str, Any]) -> str:
-    return CHARACTERS[scene["speaker"]][1].split(":", 1)[1].strip()
-
-
-async def _clip(folder: Path, i: int, scene: dict[str, Any], frame: bytes) -> bytes:
-    """Ролик сцены из папки серии или новый. Отклонённую фильтром сцену снимаем ещё раз без действия."""
-    path = folder / f"clip{i}.mp4"
-    if path.exists():
-        return path.read_bytes()
-    said = f"The speaker is {_speaker(scene)}; says in Russian: «{scene['line']}»"
+async def _generate_clip(shoot: _Shoot, path: Path, scene: dict[str, Any], frame: bytes, fix: str) -> bytes:
+    """Один ролик Veo. Отклонённую фильтром сцену снимаем ещё раз без действия."""
+    said = ""
+    if speaker := shoot.cast.get(scene.get("speaker", "")):
+        voice = f" Voice: {speaker.voice}." if speaker.voice else ""
+        said = f"The speaker is {speaker.name}, {speaker.appearance}.{voice} Says in Russian: «{scene['line']}»"
+    camera = f" Camera: {scene['camera']}." if scene.get("camera") else ""
+    extra = f" Important: {fix}" if fix else ""
     prompts = [
-        f"{scene['action']} {said} Sound: {scene['sound']}. {VIDEO_STYLE}",
-        f"The people in the image talk calmly with small natural gestures. {said} {VIDEO_STYLE}",
+        f"{scene.get('action', '')}{camera} {said} Sound: {scene.get('sound', '')}. {VIDEO_STYLE}{extra}",
+        f"The people in the image talk calmly with small natural gestures. {said} {VIDEO_STYLE}{extra}",
     ]
+    negative = ", ".join([VIDEO_NEGATIVE, *shoot.avoid()])
     for attempt, prompt in enumerate(prompts):
         try:
             result = await fal.run(VIDEO_MODEL, {
-                "prompt": prompt, "image_url": fal.data_uri(frame), "aspect_ratio": "9:16",
-                "duration": "8s", "resolution": "720p", "generate_audio": True,
+                "prompt": prompt, "negative_prompt": negative, "image_url": fal.data_uri(frame),
+                "aspect_ratio": "9:16", "duration": f"{scene.get('duration', 8)}s", "resolution": "720p",
+                "generate_audio": True,
             })
             break
         except fal.FalError as e:
@@ -160,7 +291,68 @@ async def _clip(folder: Path, i: int, scene: dict[str, Any], frame: bytes) -> by
             logger.warning("Episode clip %s moderated, retrying calm version", path)
     if not result.get("video"):
         raise EpisodeError("Модель не сняла видео (возможно, сработал фильтр безопасности)")
-    clip = await fal.download(result["video"]["url"])
+    return await fal.download(result["video"]["url"])
+
+
+async def _stills(clip: bytes, path: Path) -> list[bytes]:
+    """Три кадра из ролика для QC (начало, середина, конец). Временные файлы сразу удаляются."""
+    source = path.with_name(f"{path.stem}-qc.mp4")
+    source.write_bytes(clip)
+    stills = []
+    try:
+        # Длина — из самого файла: модель может вернуть ролик короче заказанного
+        probe = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(source),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        output, _ = await probe.communicate()
+        try:
+            duration = float(output.decode().strip())
+        except ValueError:
+            return []
+        for i, point in enumerate(STILL_POINTS):
+            still = path.with_name(f"{path.stem}-qc{i}.jpg")
+            process = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-loglevel", "error", "-ss", f"{duration * point:.2f}", "-i", str(source),
+                "-frames:v", "1", "-vf", "scale=540:-2", "-q:v", "4", "-threads", "1", str(still),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            await process.wait()
+            if still.exists():
+                stills.append(still.read_bytes())
+                still.unlink()
+    finally:
+        source.unlink(missing_ok=True)
+    return stills
+
+
+async def _clip(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any], frame: bytes) -> bytes:
+    """Ролик сцены из папки серии или новый. QC смотрит его по трём кадрам; брак переснимается один раз,
+    если пересъёмка влезает в бюджет серии, иначе — замечание в отчёт владельцу."""
+    if path.exists():
+        return path.read_bytes()
+    duration = int(scene.get("duration", 8))
+    product = shoot.photos[0] if shoot.wears(scene) and scene.get("shot") not in UNCHECKED_SHOTS else None
+    record = shoot.restart(n, "clip")
+    clip = await _generate_clip(shoot, path, scene, frame, "")
+    if stills := await _stills(clip, path):
+        verdict = await qc.check_clip(stills, shoot.describe(scene), shoot.portraits(scene), product)
+        if not verdict.ok:
+            logger.warning("Episode clip %s rejected by QC: %s", path, verdict.summary())
+            cost = duration * VIDEO_PRICE_SEC
+            if cost <= shoot.headroom:
+                # Запас списывается до await — параллельные сцены не потратят его дважды
+                shoot.headroom -= cost
+                record["clip_retakes"] += 1
+                clip = await _generate_clip(shoot, path, scene, frame, verdict.fix)
+                retake = await qc.check_clip(await _stills(clip, path), shoot.describe(scene),
+                                             shoot.portraits(scene), product)
+                if retake.ok:
+                    record["fixed"].append(f"ролик: {verdict.summary()}")
+                else:
+                    record["notes"].append(f"ролик (после пересъёмки): {retake.summary()}")
+            else:
+                record["notes"].append(f"ролик: {verdict.summary()} — на пересъёмку не хватило бюджета")
     path.write_bytes(clip)
     return clip
 
@@ -170,21 +362,21 @@ ENCODE = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "y
 SCALE = f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT},setsar=1,fps={FPS}"
 
 
-def _ffmpeg_steps(folder: Path, clips: int, output: Path) -> list[list[str]]:
+def _ffmpeg_steps(folder: Path, clips: list[Path], output: Path) -> list[list[str]]:
     """Команды ffmpeg по шагам: каждая сцена и карточка кодируются отдельно (на сервере 1 ГБ памяти —
     одновременная обработка всех роликов в 1080×1920 съедает её целиком), затем склейка без перекодирования."""
     base = ["ffmpeg", "-y", "-loglevel", "error"]
     steps = []
-    for i in range(clips):
-        steps.append(base + ["-i", str(folder / f"clip{i}.mp4"), "-vf", f"{SCALE},format=yuv420p",
-                             *ENCODE, str(folder / f"seg{i}.mp4")])
+    for i, clip in enumerate(clips):
+        steps.append(base + ["-i", str(clip), "-vf", f"{SCALE},format=yuv420p", *ENCODE, str(folder / f"seg{i}.mp4")])
     steps.append(base + [
         "-loop", "1", "-t", str(END_SECONDS), "-i", str(folder / "end.jpg"),
         # Беззвучная дорожка под финальную карточку
         "-f", "lavfi", "-t", str(END_SECONDS), "-i", "anullsrc=r=48000:cl=stereo",
-        "-vf", f"{SCALE},fade=t=in:st=0:d=0.4,format=yuv420p", "-shortest", *ENCODE, str(folder / f"seg{clips}.mp4"),
+        "-vf", f"{SCALE},fade=t=in:st=0:d=0.4,format=yuv420p", "-shortest", *ENCODE,
+        str(folder / f"seg{len(clips)}.mp4"),
     ])
-    (folder / "segments.txt").write_text("".join(f"file 'seg{i}.mp4'\n" for i in range(clips + 1)))
+    (folder / "segments.txt").write_text("".join(f"file 'seg{i}.mp4'\n" for i in range(len(clips) + 1)))
     steps.append(base + ["-f", "concat", "-safe", "0", "-i", str(folder / "segments.txt"), "-c", "copy",
                          "-movflags", "+faststart", "-f", "mp4", str(output)])
     return steps
@@ -192,45 +384,65 @@ def _ffmpeg_steps(folder: Path, clips: int, output: Path) -> list[list[str]]:
 
 def _friendly(error: fal.FalError) -> str:
     if error.moderated:
-        return "фильтр видеомодели отклонил сцену даже в спокойной версии — нажмите «Переснять» для нового сюжета"
+        return ("фильтр видеомодели отклонил сцену даже в спокойной версии — поправьте сцену или нажмите "
+                "«Другой сюжет»")
     return f"fal.ai: {error}"
 
 
-async def render_episode(post: ChannelPost, script: dict[str, Any]) -> Path:
-    """Снимает серию по сценарию (из start_parts) и заменяет ею готовое видео. EpisodeError — не получилось;
-    снятые кадры и ролики остаются в папке серии для повторной попытки."""
+def _raise_first_error(post: ChannelPost, results: list[Any]) -> None:
+    for result in results:
+        if isinstance(result, fal.FalError):
+            logger.error("Episode %s scene failed: %s", post.id, result)
+            raise EpisodeError(_friendly(result))
+        if isinstance(result, BaseException):
+            raise result
+
+
+async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[str, CastMember]) -> Path:
+    """Снимает серию по сценарию и заменяет ею готовое видео. EpisodeError — не получилось;
+    снятые кадры и ролики остаются в папке серии для повторной попытки. Отчёт QC дописывается в script["qc"]
+    (и при сбое — по уже снятым сценам)."""
     product, scenes = post.product, script.get("scenes") or []
-    if len(scenes) < SCENES or product is None or not product.wb_article:
+    if not scenes or product is None or not product.wb_article:
         raise EpisodeError("Нет сценария или товара с артикулом WB")
     photos = await product_photos(product.wb_article, PRODUCT_PHOTOS)
     if not photos:
         raise EpisodeError("Не удалось скачать фото товара с Wildberries")
-    folder, outfit = parts_dir(post), script.get("outfit", "")
+    folder = parts_dir(post)
+    folder.mkdir(parents=True, exist_ok=True)
+    shoot = _Shoot(script=script, cast=cast, photos=photos,
+                   headroom=max(0.0, get_settings().studio_budget_usd - shoot_price(script)),
+                   # Отчёт по сценам, снятым в прошлый раз (досъёмка), сохраняется
+                   report=dict(script.get("qc") or {}))
+    script["qc"] = shoot.report
+    first_key = _frame_key(shoot, scenes[0], "")
+    frame_keys = [first_key] + [_frame_key(shoot, s, first_key) for s in scenes[1:]]
+    frame_paths = [folder / f"frame-{k}.jpg" for k in frame_keys]
+    clip_paths = [folder / f"clip-{_clip_key(shoot, s, k)}.mp4" for s, k in zip(scenes, frame_keys)]
     try:
         # Первый кадр задаёт образ серии — остальные рисуются с оглядкой на него
-        first = await _frame(folder, 0, scenes[0], outfit, photos, None)
-        frames = [first] + list(await asyncio.gather(
-            *(_frame(folder, i, s, outfit, photos, first) for i, s in enumerate(scenes) if i)
-        ))
-        # return_exceptions: удачные ролики успеют сохраниться, даже если один упал
-        results = await asyncio.gather(
-            *(_clip(folder, i, s, f) for i, (s, f) in enumerate(zip(scenes, frames))), return_exceptions=True
-        )
+        first = await _frame(shoot, frame_paths[0], 1, scenes[0], None)
     except fal.FalError as e:
         logger.exception("Episode %s generation failed", post.id)
         raise EpisodeError(_friendly(e)) from e
-    for result in results:
-        if isinstance(result, fal.FalError):
-            logger.error("Episode %s clip failed: %s", post.id, result)
-            raise EpisodeError(_friendly(result))
-        if isinstance(result, BaseException):
-            raise result
+    # return_exceptions: остальные кадры и ролики дорисуются и сохранятся, даже если один упал, — «Доснять»
+    # не заплатит за них второй раз
+    rest = await asyncio.gather(*(
+        _frame(shoot, frame_paths[i], i + 1, s, first) for i, s in enumerate(scenes) if i
+    ), return_exceptions=True)
+    _raise_first_error(post, rest)
+    frames = [first, *rest]
+    clips = await asyncio.gather(
+        *(_clip(shoot, p, i + 1, s, f) for i, (p, s, f) in enumerate(zip(clip_paths, scenes, frames))),
+        return_exceptions=True,
+    )
+    _raise_first_error(post, clips)
 
     output = episode_path(post)
     async with _render_lock:
         _end_card(photos[0], product.name, product.price, product.wb_article).save(folder / "end.jpg", quality=92)
         partial = output.with_name(f"{output.name}.{os.getpid()}.part")
-        for step in _ffmpeg_steps(folder, len(scenes), partial):
+        for step in _ffmpeg_steps(folder, clip_paths, partial):
             process = await asyncio.create_subprocess_exec(
                 *step, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
             )
@@ -241,5 +453,11 @@ async def render_episode(post: ChannelPost, script: dict[str, Any]) -> Path:
                 raise EpisodeError("ffmpeg не смог склеить серию")
         # Переименование атомарно: Instagram и бот не увидят недописанный файл
         partial.rename(output)
-    shutil.rmtree(folder, ignore_errors=True)
+    # В папке остаются только кадры и ролики этого сценария — для правок до публикации
+    keep = set(frame_paths) | set(clip_paths)
+    for file in folder.iterdir():
+        if file not in keep:
+            file.unlink(missing_ok=True)
+    # Отчёт только по сценам этого сценария
+    script["qc"] = {k: v for k, v in shoot.report.items() if k.isdigit() and int(k) <= len(scenes)}
     return output

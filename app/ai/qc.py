@@ -1,0 +1,124 @@
+"""QC AI-студии: Claude смотрит дубли, как выпускающий редактор, — до того как за них заплачено дальше.
+
+- Кадр сцены (до видео, кадр стоит $0,15, ролик — $0,6–1,2): лица как на портретах актёров, наша вещь как на фото
+  с WB, анатомия, артефакты, текст и водяные знаки, план и число людей как в сцене.
+- Готовый ролик: три кадра из начала, середины и конца — лица и вещь не «поплыли», нет морфинга и надписей.
+Брак возвращается с причинами и подсказкой по-английски для перегенерации. Если проверить не удалось
+(сбой API) — дубль принимается: QC не должен останавливать съёмку.
+"""
+
+import json
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+
+import anthropic
+
+from app.ai.manager import client
+from app.ai.photo_picker import _thumb
+from app.config import get_settings
+
+logger = logging.getLogger(__name__)
+
+PROBLEM_TYPES = ["garment", "face", "anatomy", "artifact", "text", "composition"]
+PROBLEM_LABELS = {"garment": "вещь", "face": "лицо", "anatomy": "анатомия", "artifact": "артефакты",
+                  "text": "надписи", "composition": "композиция"}
+
+QC_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "ok": {"type": "boolean"},
+        "problems": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"type": {"type": "string", "enum": PROBLEM_TYPES}, "text": {"type": "string"}},
+            "required": ["type", "text"],
+            "additionalProperties": False,
+        }},
+        "fix": {"type": "string"},
+    },
+    "required": ["ok", "problems", "fix"],
+    "additionalProperties": False,
+}
+
+RULES = """Брак — то, что заметит зритель Reels:
+- garment: наша вещь на герое не совпадает с фото товара (другой тип вещи, цвет, крой, длина, детали) или её нет;
+- face: лицо или причёска героя заметно не похожи на его портрет;
+- anatomy: лишние или сросшиеся пальцы, руки, ноги; искажённое лицо; неестественная поза;
+- artifact: размытые пятна, двоящиеся предметы, «плывущие» формы, морфинг;
+- text: надписи, субтитры, логотипы, водяные знаки;
+- composition: план или число людей не как в описании сцены.
+Мелочи (складки ткани, свет, фон) — не брак. ok = true, если брака нет.
+problems — по-русски, коротко и конкретно. fix — одна-две фразы по-английски: что добавить в промпт при
+перегенерации, чтобы исправить (пусто, если ok)."""
+
+
+@dataclass
+class Verdict:
+    ok: bool = True
+    problems: list[dict[str, str]] = field(default_factory=list)
+    fix: str = ""
+
+    @property
+    def garment(self) -> bool:
+        return any(p["type"] == "garment" for p in self.problems)
+
+    def summary(self) -> str:
+        return "; ".join(f"{PROBLEM_LABELS.get(p['type'], p['type'])}: {p['text']}" for p in self.problems)
+
+
+def _image(label: str, jpeg: bytes) -> list[dict[str, Any]]:
+    return [
+        {"type": "text", "text": label},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": _thumb(jpeg)}},
+    ]
+
+
+async def _review(content: list[dict[str, Any]], what: str) -> Verdict:
+    try:
+        response = await client.beta.messages.create(
+            model=get_settings().ai_model,
+            max_tokens=2048,
+            output_config={"effort": "low", "format": {"type": "json_schema", "schema": QC_SCHEMA}},
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            messages=[{"role": "user", "content": content}],
+        )
+        data = json.loads("".join(b.text for b in response.content if b.type == "text"))
+        return Verdict(ok=bool(data["ok"]) or not data["problems"], problems=data["problems"], fix=data["fix"])
+    except (anthropic.APIError, json.JSONDecodeError, KeyError, TypeError):
+        logger.exception("QC of %s failed — accepting it", what)
+        return Verdict()
+
+
+def _references(portraits: dict[str, bytes], product: bytes | None) -> list[dict[str, Any]]:
+    content: list[dict[str, Any]] = []
+    for name, portrait in portraits.items():
+        content += _image(f"Портрет актёра — {name}:", portrait)
+    if product is not None:
+        content += _image("Фото нашего товара (вещь, которую носит герой; человек на фото не важен):", product)
+    return content
+
+
+async def check_keyframe(frame: bytes, scene: str, portraits: dict[str, bytes], product: bytes | None) -> Verdict:
+    """Кадр сцены перед видео. portraits — имя актёра в кадре → портрет; product — фото товара, если вещь
+    должна быть видна (иначе вещь не проверяется)."""
+    content = _references(portraits, product)
+    content += _image("Кадр, который проверяем:", frame)
+    content.append({"type": "text", "text": (
+        f"Ты — QC выпускающий редактор реалистичного сериала. Проверь кадр сцены перед анимацией.\n"
+        f"Сцена: {scene}\n{RULES}" + ("" if product else "\nВещь в этом кадре не проверяй.")
+    )})
+    return await _review(content, "keyframe")
+
+
+async def check_clip(stills: list[bytes], scene: str, portraits: dict[str, bytes], product: bytes | None) -> Verdict:
+    """Готовый ролик по трём кадрам: начало, середина, конец."""
+    content = _references(portraits, product)
+    for n, still in enumerate(stills, 1):
+        content += _image(f"Кадр {n} из ролика:", still)
+    content.append({"type": "text", "text": (
+        f"Ты — QC выпускающий редактор реалистичного сериала. Это кадры из начала, середины и конца "
+        f"сгенерированного ролика сцены. Проверь, что лица и вещь не «поплыли» по ходу ролика и нет брака.\n"
+        f"Сцена: {scene}\n{RULES}" + ("" if product else "\nВещь в этом ролике не проверяй.")
+    )})
+    return await _review(content, "clip")

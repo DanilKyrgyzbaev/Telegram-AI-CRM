@@ -3,7 +3,7 @@
 import io
 from collections import OrderedDict
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Response
 from fastapi.responses import FileResponse
 from PIL import Image
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,6 +13,7 @@ from app.models import ChannelPost, Product
 from app.services.post_card import post_card
 from app.services.reel_video import ReelError, reel_video
 from app.services.series_video import episode_path
+from app.services.studio import portrait_path
 from app.services.story_image import story_image
 from app.services.wb_images import product_photo
 
@@ -133,3 +134,12 @@ async def episode_file(post_id: int, session: AsyncSession = Depends(get_session
         raise HTTPException(status_code=404)
     # Серию могут переснять под тем же адресом — долго не кэшируем
     return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "public, max-age=300"})
+
+
+@router.get("/media/cast/{slug}.jpg")
+async def cast_portrait(slug: str = Path(pattern=r"^[a-z0-9_]{1,32}$")) -> FileResponse:
+    """Портрет актёра AI-студии (вкладка AI Studio в админке). Адрес меняется вместе с портретом (?v=)."""
+    path = portrait_path(slug)
+    if path is None:
+        raise HTTPException(status_code=404)
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
