@@ -236,10 +236,15 @@
             (~${{ "%.2f"|format(step_cost) }})</button>
         </form>
         {% endif %}
-        {% if can_publish %}
-        <form method="POST" onsubmit="return confirm('Опубликовать серию в канал и Instagram?')">
+        {% if can_publish and not final_blocking %}
+        <form method="POST" onsubmit="return confirm('Опубликовать в канал и Instagram?')">
           <input type="hidden" name="action" value="publish">
           <button class="btn btn-primary w-100">📢 Опубликовать</button>
+        </form>
+        {% elif can_publish %}
+        <form method="POST" onsubmit="return confirm('Финальный QC нашёл критичный брак. Вы посмотрели видео и всё равно публикуете?')">
+          <input type="hidden" name="action" value="publish_force">
+          <button class="btn btn-outline-danger w-100">⛔ Опубликовать вопреки QC</button>
         </form>
         {% endif %}
         {% if editable %}
@@ -276,6 +281,13 @@
         {% if missing %}<div class="small mt-2">🖼 Портрет нарисуется перед съёмкой: {{ missing|map(attribute="name")|join(", ") }}</div>{% endif %}
       </div>
     </div>
+
+    {% if final %}
+    <div class="card mb-3 {% if final_blocking %}border-danger{% endif %}">
+      <div class="card-header"><h3 class="card-title">🎬 Финальный QC ролика</h3></div>
+      <div class="card-body small" style="white-space: pre-wrap">{{ final_text }}</div>
+    </div>
+    {% endif %}
 
     {% if qc %}
     <div class="card mb-3">

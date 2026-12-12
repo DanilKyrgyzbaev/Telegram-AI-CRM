@@ -42,7 +42,7 @@ IDLE_SECONDS = 5  # как часто исполнитель смотрит в �
 STAGE_LABELS = {
     "writing": "агенты пишут сценарий", "portraits": "рисуются портреты", "music": "сочиняется музыка",
     "prompts": "промпт-инженер пишет промпты", "frames": "рисуются кадры", "clips": "снимаются ролики",
-    "assembly": "склейка",
+    "assembly": "склейка", "final_qc": "финальная проверка ролика",
 }
 WORKER_ID = f"{socket.gethostname()}:{os.getpid()}"[:64]
 

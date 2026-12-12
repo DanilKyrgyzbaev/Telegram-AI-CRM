@@ -16,13 +16,14 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.manager import client
+from app.ai.series import parse_script
 from app.ai.studio_tools import STUDIO_TOOL_NAMES, STUDIO_TOOLS, run_studio_tool
 from app.ai.tooling import STRICT_LIMIT, tool
 from app.config import get_settings
 from app.models import ChannelPost, Product, StudioMessage
-from app.services import dashboard
+from app.services import dashboard, final_qc
 from app.services.broadcasts import format_local, local_tz, utcnow
-from app.services.channel_posts import KIND_LABELS, STATUS_LABELS, start_generation
+from app.services.channel_posts import KIND_LABELS, STATUS_LABELS, allow_despite_qc, start_generation
 from app.services.content_plan import create_daily_drafts, products_by_freshness
 from app.services.promo import current_promo, format_expires
 from app.services.studio import PORTRAIT_PRICE
@@ -112,8 +113,10 @@ TOOLS = [
           {"limit": {"type": "integer", "description": "Сколько показать, 1–20"}}, strict=False),
     tool("rewrite_post", "AI заново пишет черновик (или пост с ошибкой) с учётом пожелания.",
           {"post_id": POST_ID, "wish": {"type": "string", "description": "Что изменить или пустая строка"}}),
-    tool("publish_post", "Публикует черновик сейчас (канал, Instagram). Только по прямой просьбе владельца.",
-          {"post_id": POST_ID}),
+    tool("publish_post", "Публикует черновик сейчас (канал, Instagram). Только по прямой просьбе владельца. "
+          "Ролик с критичным браком финального QC не публикуется: перескажи владельцу причины; despite_final_qc=true — "
+          "только если он, посмотрев видео, прямо просит опубликовать всё равно.",
+          {"post_id": POST_ID, "despite_final_qc": {"type": "boolean"}}),
     tool("stats", "Статистика CRM: новые клиенты, сообщения, сканы QR, посты, промокод.", {}, strict=False),
     *STUDIO_TOOLS,
 ]
@@ -216,6 +219,11 @@ async def _run_tool(name: str, args: dict[str, Any], session: AsyncSession, bot:
             return f"Переписываю #{post.id}; новый черновик придёт владельцу."
         if not post.text:
             return f"У #{post.id} ещё нет текста."
+        if reasons := final_qc.blocking_reasons(parse_script(post)):
+            if not args.get("despite_final_qc"):
+                return (f"Не публикую #{post.id}: финальный QC нашёл критичный брак — " + "; ".join(reasons)
+                        + ". Предложи владельцу переснять или опубликовать вопреки QC.")
+            await allow_despite_qc(session, post)
         # Публикует планировщик бота в течение 30 секунд и присылает итог владельцу
         post.status, post.scheduled_at = "scheduled", utcnow()
         await session.commit()

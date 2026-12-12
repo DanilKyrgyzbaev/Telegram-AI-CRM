@@ -21,11 +21,12 @@ from app.ai import owner, prompter
 from app.ai.series import parse_script
 from app.db import SessionLocal
 from app.models import ChannelPost, Product, StudioActor, StudioMessage, StudioTrack
-from app.services import fal, jobs, keyframes, music, quality, shot_recipes, studio, wb_keyframes
+from app.services import fal, final_qc, jobs, keyframes, music, quality, shot_recipes, studio, wb_keyframes
 from app.config import get_settings
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import (
-    STATUS_LABELS, restart_episode_script, start_generation, start_shooting, step_cost, step_message, storyboard,
+    STATUS_LABELS, allow_despite_qc, restart_episode_script, start_generation, start_shooting, step_cost, step_message,
+    storyboard,
 )
 from app.services.series_video import VIDEO_PRICE_SEC, delete_episode_files, episode_path, frame_path
 
@@ -151,6 +152,8 @@ class StudioView(BaseView):
             "editable": post.status in studio.EDITABLE and bool(script.get("scenes")),
             "can_shoot": post.status in ("script_ready", "storyboard", "failed") and bool(script.get("scenes")),
             "can_publish": post.status == "draft" and episode_path(post).exists(),
+            "final": script.get("final_qc") or {}, "final_text": final_qc.text(script),
+            "final_blocking": final_qc.blocking_reasons(script),
             "can_delete": post.status in ("draft", "failed", "script_ready", "storyboard"),
             "video": _video_url(post), "product": post.product,
             "costumes": "\n".join(f"{slug}: {outfit}" for slug, outfit in (script.get("costumes") or {}).items()),
@@ -291,9 +294,14 @@ class StudioView(BaseView):
             if not await restart_episode_script(session, post, request):
                 return _url("episode", post.id, err="Эту серию сейчас нельзя переписать")
             return _url("episode", post.id, msg="Агенты переписывают сценарий — 1–3 минуты")
-        if action == "publish":
+        if action in ("publish", "publish_force"):
             if post.status != "draft" or not episode_path(post).exists():
                 return _url("episode", post.id, err="Публикуется только снятая серия")
+            if action == "publish_force":
+                await allow_despite_qc(session, post)
+            elif reasons := final_qc.blocking_reasons(parse_script(post)):
+                return _url("episode", post.id, err="Финальный QC нашёл критичный брак: " + "; ".join(reasons)
+                            + " — переснимите или опубликуйте вопреки QC")
             # Публикует планировщик бота в течение 30 секунд; итог придёт в Telegram
             post.status, post.scheduled_at = "scheduled", utcnow()
             await session.commit()

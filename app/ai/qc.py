@@ -7,6 +7,7 @@
 (сбой API) — дубль принимается: QC не должен останавливать съёмку.
 """
 
+import base64
 import json
 import logging
 from dataclasses import dataclass, field
@@ -126,3 +127,62 @@ async def check_clip(stills: list[bytes], scene: str, portraits: dict[str, bytes
         f"Сцена: {scene}\n{RULES}" + ("" if product else "\nВещь в этом ролике не проверяй.")
     )})
     return await _review(content, "clip")
+
+
+# ── Финальный QC собранного ролика (#34) ───────────────────────────────
+
+FINAL_TYPES = ["garment", "face", "costume", "color", "text", "end_card", "other"]
+FINAL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "issues": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string", "enum": FINAL_TYPES},
+                "scene": {"type": "integer"},
+                "severity": {"type": "string", "enum": ["critical", "minor"]},
+                "text": {"type": "string"},
+            },
+            "required": ["type", "scene", "severity", "text"],
+            "additionalProperties": False,
+        }},
+    },
+    "required": ["summary", "issues"],
+    "additionalProperties": False,
+}
+FINAL_RULES = """Ты — выпускающий редактор. Перед тобой раскадровка ГОТОВОГО ролика: кадры из начала, середины и конца
+каждой сцены (подписи «сц.N нач/сер/кон») и финальная карточка. Проверь ролик целиком, а не кадры по отдельности:
+- garment: наша вещь на герое во всех сценах та же, что на фото товара (тип, цвет, крой) — critical, если не та;
+- face: лицо и причёска героя одинаковы во всех сценах и похожи на портрет — critical, если в какой-то сцене другой
+  человек;
+- costume: одежда остальных героев не меняется между сценами одной серии; color: цвет и свет не скачут на стыках;
+- text: мусорный или искажённый текст, водяные знаки, субтитры от модели;
+- end_card: на финальной карточке название, цена и артикул как ниже (ожидаемые значения);
+- other: что-то ещё, что испортит ролик для зрителя.
+scene — номер сцены (0 — весь ролик или карточка). severity critical — с этим публиковать нельзя, minor — заметно,
+но не катастрофа. Мелочи (складки, лёгкий шум) не пиши. summary — общий вывод одной-двумя фразами. По-русски."""
+
+
+async def check_final(sheet: bytes, end_card: bytes, portraits: dict[str, bytes], product: bytes | None,
+                      expected: str) -> dict[str, Any] | None:
+    """Финальный QC: раскадровка готового ролика целиком. None — проверить не удалось (это не блокирует)."""
+    content = _references(portraits, product)
+    content.append({"type": "text", "text": "Раскадровка готового ролика:"})
+    content.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                "data": base64.b64encode(sheet).decode()}})
+    content += _image("Финальная карточка:", end_card)
+    content.append({"type": "text", "text": f"{FINAL_RULES}\nОжидаемо на карточке: {expected}"})
+    try:
+        response = await client.beta.messages.create(
+            model=get_settings().ai_model,
+            max_tokens=4096,
+            output_config={"effort": "low", "format": {"type": "json_schema", "schema": FINAL_SCHEMA}},
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            messages=[{"role": "user", "content": content}],
+        )
+        return json.loads("".join(b.text for b in response.content if b.type == "text"))
+    except (anthropic.APIError, json.JSONDecodeError, KeyError, TypeError):
+        logger.exception("Final QC failed")
+        return None

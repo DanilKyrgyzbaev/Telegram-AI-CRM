@@ -516,6 +516,13 @@ def frame_keys(script: dict[str, Any], cast: dict[str, CastMember]) -> list[str]
     return [first] + [_frame_key(shoot, s, first) for s in scenes[1:]]
 
 
+def clip_paths(post: ChannelPost, script: dict[str, Any], cast: dict[str, CastMember]) -> list[Path]:
+    """Ролики сцен текущего сценария в папке серии (по отпечаткам) — для финального QC."""
+    shoot = _shoot_for(script, cast, [])
+    return [parts_dir(post) / f"clip-{_clip_key(shoot, s, k)}.mp4"
+            for s, k in zip(script.get("scenes") or [], frame_keys(script, cast))]
+
+
 def frame_path(post: ChannelPost, key: str) -> Path:
     return parts_dir(post) / f"frame-{key}.jpg"
 
