@@ -27,11 +27,12 @@ from app.instagram import api as instagram
 from app.models import ChannelPost, StudioJob
 from app.services.broadcasts import format_local, utcnow
 from app.services.reel_video import ReelError, parse_reel, reel_video
-from app.services import fal, jobs, keyframes, music, quality, studio, wb_keyframes
+from app.services import fal, final_qc, jobs, keyframes, music, quality, studio, wb_keyframes
 from app.services.series_video import (
     PORTRAIT_PRICE, EpisodeError, add_spend, delete_episode_files, delete_parts, draw_keyframes, episode_path,
-    frame_keys, frame_path, render_episode,
+    clip_paths, frame_keys, frame_path, render_episode,
 )
+from app.services.wb_images import product_photos
 from app.services.music import MUSIC_PRICE
 from app.services.story_image import story_image
 from app.services.wb_images import CAPTION_LIMIT, product_photo
@@ -94,10 +95,12 @@ def admin_keyboard(post: ChannelPost) -> InlineKeyboardMarkup:
     if post.kind != "ad" or post.script:
         rewrite = "🔄 Другой сюжет" if post.kind in studio.STUDIO_KINDS else "🔄 Переписать"
         second.insert(0, InlineKeyboardButton(text=rewrite, callback_data=f"post:rewrite:{post.id}"))
-    rows += [
-        [InlineKeyboardButton(text="📢 Опубликовать сейчас", callback_data=f"post:publish:{post.id}")],
-        second,
-    ]
+    if post.kind in VIDEO_KINDS and final_qc.blocking_reasons(parse_script(post)):
+        # Финальный QC нашёл критичный брак — публикация только явным «вопреки QC»
+        publish = InlineKeyboardButton(text="⛔ Опубликовать вопреки QC", callback_data=f"post:pubforce:{post.id}")
+    else:
+        publish = InlineKeyboardButton(text="📢 Опубликовать сейчас", callback_data=f"post:publish:{post.id}")
+    rows += [[publish], second]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -176,7 +179,7 @@ async def send_draft_to_admins(bot: Bot, post: ChannelPost) -> None:
         script = parse_script(post)
         title = (f"🎞 Серия {script.get('number', '?')} «{html.escape(script.get('title', ''))}» (#{post.id}) "
                  "для канала и Instagram. Посмотрите видео и решите")
-        if report := studio.qc_text(script):
+        if report := "\n\n".join(filter(None, [studio.qc_text(script), final_qc.text(script)])):
             # Сообщение с заголовком уходит без HTML-разметки — отчёт как есть
             title = f"{report}\n\n{title}"
     elif post.kind == "reel":
@@ -376,6 +379,9 @@ async def run_shoot_job(bot: Bot, job: StudioJob, stage: Callable[[str], Awaitab
             await _ensure_music(session, script)
             cast = await _prepare_cast(session, script, stage)
             await render_episode(post, script, cast, on_stage=stage)
+            # Третий уровень QC: готовый ролик целиком (стыки, лица и вещь во всех сценах, карточка)
+            await stage("final_qc")
+            script["final_qc"] = await _final_review(post, script, cast)
         except BaseException:
             # Отчёт QC и промпты по уже снятым сценам сохраняются — повтор возьмёт их
             post.script = json.dumps(script, ensure_ascii=False)
@@ -385,6 +391,15 @@ async def run_shoot_job(bot: Bot, job: StudioJob, stage: Callable[[str], Awaitab
         post.status, post.error = "draft", None
         await session.commit()
     await send_draft_to_admins(bot, post)
+
+
+async def _final_review(post: ChannelPost, script: dict, cast: dict) -> dict:
+    product = post.product
+    photos = await product_photos(product.wb_article, 1) if product.wb_article else []
+    portraits = {m.name: m.portrait for m in cast.values() if m.portrait}
+    expected = f"название «{product.name}», цена {product.price:.0f} ₽, артикул {product.wb_article}"
+    return await final_qc.review(episode_path(post), clip_paths(post, script, cast), portraits,
+                                 photos[0] if photos else None, expected)
 
 
 async def fail_shoot_job(bot: Bot, job: StudioJob, reason: str) -> None:
@@ -562,6 +577,15 @@ async def step_cost(session: AsyncSession, post: ChannelPost, kind: str) -> floa
     return cost["video"] + cost["music"]
 
 
+async def allow_despite_qc(session: AsyncSession, post: ChannelPost) -> None:
+    """Владелец явно разрешил публикацию вопреки критичному вердикту финального QC."""
+    script = parse_script(post)
+    if script.get("final_qc"):
+        script["final_qc"]["override"] = True
+        post.script = json.dumps(script, ensure_ascii=False)
+        await session.commit()
+
+
 async def create_auto_post(*, product_id: int | None = None, discount_id: int | None = None) -> None:
     """Пост, который AI пишет сам: о новом товаре или промокоде."""
     async with SessionLocal() as session:
@@ -669,6 +693,21 @@ async def publish_story(session: AsyncSession, post: ChannelPost) -> bool:
 
 async def publish_and_report(bot: Bot, post_id: int, statuses: tuple[str, ...]) -> None:
     async with SessionLocal() as session:
+        # Ролик с критичным браком финального QC не публикуется ни кнопкой, ни из админки, ни по расписанию
+        candidate = await session.get(ChannelPost, post_id)
+        if candidate is not None and candidate.kind in VIDEO_KINDS and candidate.status in statuses and (
+                reasons := final_qc.blocking_reasons(parse_script(candidate))):
+            if candidate.status == "scheduled":
+                candidate.status = "draft"
+                await session.commit()
+            await _notify_admins(
+                bot, f"⛔ {describe(candidate).capitalize()} не опубликован: финальный QC нашёл критичный брак —\n"
+                     + "\n".join(f"• {html.escape(r)}" for r in reasons)
+                     + "\nМожно переснять серию или опубликовать вопреки QC.",
+                InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                    text="⛔ Опубликовать вопреки QC", callback_data=f"post:pubforce:{post_id}")]]),
+            )
+            return
         post = await claim(session, post_id, statuses)
         if post is None:
             return
@@ -681,8 +720,10 @@ async def publish_and_report(bot: Bot, post_id: int, statuses: tuple[str, ...]) 
         if await publish(bot, session, post):
             instagram_note = await publish_instagram(session, post)
             if post.kind == "episode":
-                # Серия вышла: её события — в библию сериала, черновые кадры больше не нужны
+                # Серия вышла: её события — в библию сериала
                 await studio.on_published(session, post)
+            if post.kind in studio.STUDIO_KINDS:
+                # Черновые кадры и ролики больше не нужны
                 delete_parts(post)
             await _notify_admins(
                 bot, "\n".join(filter(None, [f"✅ {describe(post).capitalize()} опубликован в канале.", instagram_note]))

@@ -9,7 +9,8 @@ from app.config import get_settings
 from app.models import ChannelPost, Product
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import (
-    describe, publish_and_report, restart_episode_script, send_script_to_admins, start_generation, start_shooting,
+    allow_despite_qc, describe, publish_and_report, restart_episode_script, send_script_to_admins, start_generation,
+    start_shooting,
     step_cost, step_message, storyboard,
 )
 from app.services.content_plan import create_daily_drafts, products_by_freshness
@@ -142,6 +143,19 @@ async def post_publish(callback: CallbackQuery) -> None:
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer("Публикую…")
     await publish_and_report(callback.bot, post_id, ("draft", "failed"))
+
+
+@router.callback_query(F.data.startswith("post:pubforce:"))
+async def post_publish_despite_qc(callback: CallbackQuery, session: AsyncSession) -> None:
+    # Владелец посмотрел видео и решил публиковать, хотя финальный QC нашёл критичный брак
+    post = await session.get(ChannelPost, int(callback.data.rsplit(":", 1)[1]))
+    if post is None or post.status not in ("draft", "failed"):
+        await callback.answer("Этот ролик уже нельзя опубликовать.", show_alert=True)
+        return
+    await allow_despite_qc(session, post)
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.answer("Публикую вопреки QC…")
+    await publish_and_report(callback.bot, post.id, ("draft", "failed"))
 
 
 @router.callback_query(F.data.startswith("post:rewrite:"))
