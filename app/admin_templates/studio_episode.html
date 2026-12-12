@@ -7,7 +7,7 @@
         <div class="d-flex justify-content-between align-items-start">
           <div>
             <h3 class="mb-1">
-              {% if script.number %}Серия {{ script.number }} · {% endif %}«{{ script.title or "сценарий пишется…" }}»
+              {% if post.kind == "ad" %}📣 Рекламный ролик · {% elif script.number %}Серия {{ script.number }} · {% endif %}«{{ script.title or "сценарий пишется…" }}»
               <span class="text-secondary">#{{ post.id }}</span>
             </h3>
             {% if script.logline %}<div class="text-secondary">{{ script.logline }}</div>{% endif %}

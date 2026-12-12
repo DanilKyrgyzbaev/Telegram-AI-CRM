@@ -532,7 +532,7 @@ class ChannelPostAdmin(ModelView, model=ChannelPost):
         data["text"] = (data.get("text") or "").strip()
         if scheduled_at := data.get("scheduled_at"):
             data["scheduled_at"] = scheduled_at.replace(tzinfo=local_tz()).astimezone(timezone.utc).replace(tzinfo=None)
-        if model.kind == "episode" and model.status in ("script_ready", "keyframes", "storyboard", "shooting"):
+        if model.kind in ("episode", "ad") and model.status in ("script_ready", "keyframes", "storyboard", "shooting"):
             # Серия идёт своим путём (сценарий → одобрение → съёмка): правка подписи статус не меняет
             return
         if not data["text"]:

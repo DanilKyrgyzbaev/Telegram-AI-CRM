@@ -86,13 +86,13 @@ async def _episode(session: AsyncSession, post_id: Any) -> ChannelPost | None:
         post = await session.get(ChannelPost, int(post_id))
     except (TypeError, ValueError):
         return None
-    return post if post and post.kind == "episode" else None
+    return post if post and post.kind in studio.STUDIO_KINDS else None
 
 
 async def run_studio_tool(name: str, args: dict[str, Any], session: AsyncSession) -> str:
     if name == "studio_board":
         posts = await session.scalars(
-            select(ChannelPost).where(ChannelPost.kind == "episode").order_by(ChannelPost.id.desc())
+            select(ChannelPost).where(ChannelPost.kind.in_(studio.STUDIO_KINDS)).order_by(ChannelPost.id.desc())
             .limit(max(1, min(int(args.get("limit") or 10), 20)))
         )
         lines = []

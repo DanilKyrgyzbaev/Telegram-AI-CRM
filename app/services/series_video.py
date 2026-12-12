@@ -28,9 +28,9 @@ from typing import Any, Awaitable, Callable
 from app.ai import qc
 from app.config import get_settings
 from app.models import ChannelPost
-from app.services import fal, music
+from app.services import fal, music, wb_keyframes
 from app.services.reel_video import END_SECONDS, FPS, HEIGHT, WIDTH, ReelError, _end_card, _render_lock
-from app.services.wb_images import product_photos
+from app.services.wb_images import product_photo, product_photos
 
 logger = logging.getLogger(__name__)
 
@@ -105,9 +105,10 @@ def delete_episode_files(post: ChannelPost) -> None:
 
 
 def shoot_price(script: dict[str, Any]) -> float:
-    """Цена кадров и видео серии без перерисовок и портретов."""
+    """Цена кадров и видео серии без перерисовок и портретов. Кадры из фото WB бесплатные."""
     scenes = script.get("scenes") or []
-    return len(scenes) * FRAME_PRICE + sum(int(s.get("duration", 8)) for s in scenes) * VIDEO_PRICE_SEC
+    generated = sum(1 for s in scenes if wb_keyframes.keyframe_source(s, script) == "generated")
+    return generated * FRAME_PRICE + sum(int(s.get("duration", 8)) for s in scenes) * VIDEO_PRICE_SEC
 
 
 @dataclass
@@ -119,6 +120,8 @@ class _Shoot:
     photos: list[bytes]
     # Деньги, которые ещё можно потратить на пересъёмку бракованных роликов, не выходя из бюджета серии
     headroom: float
+    # «Чистое» фото товара без надписей — из него собираются товарные кадры (#32)
+    hero: bytes | None = None
     report: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def spent(self, n: int, kind: str, amount: float) -> None:
@@ -180,6 +183,9 @@ def _portrait_id(member: CastMember | None) -> str:
 
 
 def _frame_key(shoot: _Shoot, scene: dict[str, Any], first: str) -> str:
+    if wb_keyframes.keyframe_source(scene, shoot.script) == "wb_photo":
+        # Кадр из фото WB зависит только от фото и рецепта (как кадрировать) — модель картинок и сюжет его не меняют
+        return _fingerprint("wb_photo", shoot.script.get("wb_photo"), scene.get("recipe"))
     people = [(c, shoot.cast[c].appearance, _portrait_id(shoot.cast[c])) for c in scene["characters"]
               if c in shoot.cast]
     return _fingerprint(get_settings().studio_image_model, scene.get("place"), scene.get("location"),
@@ -270,6 +276,11 @@ async def _frame(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any], previ
     с подсказкой. Вещь не как на товаре — серия не снимается дальше; прочие замечания — в отчёт владельцу."""
     if path.exists():
         return path.read_bytes()
+    if wb_keyframes.keyframe_source(scene, shoot.script) == "wb_photo" and shoot.hero:
+        # Товарный план — кадр из настоящего «чистого» фото WB: без генерации и QC кадра, бесплатно (#32)
+        frame = wb_keyframes.compose(shoot.hero, scene.get("recipe", ""))
+        path.write_bytes(frame)
+        return frame
     product = shoot.photos[0] if shoot.wears(scene) and scene.get("shot") not in UNCHECKED_SHOTS else None
     record, verdict, first_problems = shoot.restart(n, "frame"), None, ""
     for attempt in range(FRAME_ATTEMPTS):
@@ -493,6 +504,12 @@ def _trim_report(script: dict[str, Any], shoot: _Shoot) -> None:
     script["qc"] = {k: v for k, v in shoot.report.items() if k.isdigit() and int(k) <= count}
 
 
+async def _hero_photo(post: ChannelPost, script: dict[str, Any]) -> bytes | None:
+    """«Чистое» фото товара (номер в карточке — script["wb_photo"]) для товарных кадров."""
+    number = script.get("wb_photo")
+    return await product_photo(post.product.wb_article, int(number)) if number and post.product.wb_article else None
+
+
 async def draw_keyframes(post: ChannelPost, script: dict[str, Any], cast: dict[str, CastMember],
                          notes: dict[str, str] | None = None,
                          on_stage: Callable[[str], Awaitable[None]] = _nothing) -> list[Path]:
@@ -503,6 +520,10 @@ async def draw_keyframes(post: ChannelPost, script: dict[str, Any], cast: dict[s
     scenes = script["scenes"]
     parts_dir(post).mkdir(parents=True, exist_ok=True)
     shoot = _shoot_for(script, cast, photos)
+    shoot.hero = await _hero_photo(post, script)
+    if script.get("wb_photo") and shoot.hero is None:
+        # Фото не скачалось — товарные кадры нарисует модель по референсам
+        script["wb_photo"] = 0
     script["qc"] = shoot.report
     keys = frame_keys(script, cast)
     paths = [frame_path(post, k) for k in keys]
@@ -552,7 +573,8 @@ async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[s
     output = episode_path(post)
     await on_stage("assembly")
     async with _render_lock:
-        _end_card(photos[0], product.name, product.price, product.wb_article).save(folder / "end.jpg", quality=92)
+        _end_card(photos[0], product.name, product.price, product.wb_article,
+                  offer=str(script.get("offer") or "")[:60]).save(folder / "end.jpg", quality=92)
         partial = output.with_name(f"{output.name}.{os.getpid()}.part")
         for step in _ffmpeg_steps(folder, clip_paths, partial):
             process = await asyncio.create_subprocess_exec(

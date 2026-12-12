@@ -106,6 +106,40 @@ STORY_SCHEMA = {
 }
 STORY_FIELDS = tuple(STORY_SCHEMA["properties"])
 
+AD_WRITER_PROMPT = f"""Ты — сценарист коротких рекламных роликов (Reels, 9:16) для магазина одежды{{shop}}. Ролик продаёт ОДНУ вещь:
+{MIN_SCENES}–{MAX_SCENES} сцен, всего до {{seconds}} секунд. Цель — чтобы зритель захотел купить.
+Структура (выбирай рецепт каждой сцене из каталога ниже, по смыслу):
+- первая сцена — крючок за 2 секунды: узнаваемая проблема или ситуация (problem_hook) — или сразу эффектный показ;
+- показ вещи целиком (product_reveal) и, если есть интересная деталь, — деталь (detail_insert): эти кадры берутся
+  с настоящих фото товара, в них нет людей и реплик (line пустой, characters пустой);
+- вещь в деле на человеке (usage_scene) и эффект (effect_result);
+- финал — призыв (cta_end) без реплики; offer — короткий текст призыва для финальной карточки (до 40 символов,
+  без выдуманных скидок: «Ищите на Wildberries», «Тёплые на всю зиму» и т. п.).
+Правила:
+- ТОЛЬКО факты о товаре из блока «Факты» ниже; ничего из «НЕЛЬЗЯ обещать». Без выдуманных цифр, скидок и составов.
+- Реплики — короткие и живые, по-русски, до {LINE_LIMIT} символов, их говорит человек в кадре. Без цен в репликах.
+- Люди в кадре — только актёры из списка (slug). Если нужен новый человек (модель) — опиши его в new_characters.
+  wearer — slug того, кто носит вещь в сценах с людьми; если людей нет — пустая строка.
+- В сцене не больше двух человек, говорящий в кадре.
+{FILTER_RULES}
+- place, action, sound, outfit — по-английски. outfit: вещь называй только «the garment from the product photos».
+- title — название ролика в 1–4 слова; logline — суть одной фразой; summary — пусто; bible_patch — пусто.
+- caption — подпись к Reels: 1–2 предложения с пользой вещи, 1–2 эмодзи, 3–5 хэштегов."""
+AD_BEAT_SCHEMA = {
+    "type": "object",
+    "properties": {**BEAT_SCHEMA["properties"],
+                   "recipe": {"type": "string", "enum": [r.id for r in shot_recipes.for_format("product_demo")]}},
+    "required": [*BEAT_SCHEMA["required"], "recipe"],
+    "additionalProperties": False,
+}
+AD_STORY_SCHEMA = {
+    "type": "object",
+    "properties": {**STORY_SCHEMA["properties"], "scenes": {"type": "array", "items": AD_BEAT_SCHEMA},
+                   "offer": {"type": "string"}},
+    "required": [*STORY_SCHEMA["required"], "offer"],
+    "additionalProperties": False,
+}
+
 CASTING_PROMPT = """Ты — директор по кастингу реалистичного сериала. Для каждого нового героя придумай актёра:
 - appearance — внешность по-английски для модели, которая рисует кадры: возраст, волосы, глаза, телосложение,
   особые приметы. Конкретно и узнаваемо, но непохоже на уже существующих актёров (они ниже).
@@ -216,6 +250,17 @@ score — от 1 до 10. verdict approve — если {APPROVE_SCORE}+ и не�
 issues — что исправить: target story (сюжет, реплики, герои — шоураннеру), art (одежда, цвет, образ серии —
 арт-директору) или direction (планы, камера, свет, длительность — режиссёру); blocking — с этим нельзя снимать. Замечания автоматической проверки (если есть)
 всегда блокирующие. strengths — что удалось, одной фразой. Пиши по-русски."""
+AD_PRODUCER_PROMPT = f"""Ты — продюсер рекламы магазина одежды. Оцени сценарий рекламного ролика (Reels) ДО платной съёмки,
+строго, по конверсии. Критерии:
+- первые 2 секунды цепляют (проблема, ситуация или эффектный кадр);
+- вещь видна целиком и узнаваемо (показ товара), есть понятная польза;
+- все утверждения о товаре следуют из фактов; ничего из «НЕЛЬЗЯ обещать» — иначе это блокирующая проблема;
+- реплики короткие и естественные, ролик не перегружен; финал — понятный призыв;
+- длительности успевают за действие и реплики; правила видеомодели соблюдены:
+{FILTER_RULES}
+score 1–10; verdict approve — если {APPROVE_SCORE}+ и нет блокирующих проблем. issues — target story (сценарий, реплики,
+утверждения), art (одежда, цвет, образ) или direction (планы, камера, длительность); blocking — нельзя снимать.
+Замечания автоматической проверки — всегда блокирующие. strengths — что удалось. Пиши по-русски."""
 VERDICT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -244,13 +289,14 @@ class _Brief:
     product: str
     library: str  # музыкальная библиотека — для режиссёра
     track_ids: set[int] = field(default_factory=set)
+    ad: bool = False  # рекламный ролик товара, а не серия
 
 
 def _dump(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, indent=1)
 
 
-async def _ask(role: str, system: str, prompt: str, schema: dict[str, Any], effort: str = "medium",
+async def _ask(role: str, system: str, prompt: str | list[dict[str, Any]], schema: dict[str, Any], effort: str = "medium",
                max_tokens: int = 8192) -> dict[str, Any] | None:
     """Один вызов агента: JSON по схеме или None, если AI не ответил."""
     try:
@@ -306,6 +352,40 @@ async def _showrunner(context: str, previous: dict[str, Any] | None, request: st
     shop = f" {settings.shop_name}" if settings.shop_name else ""
     return await _ask("showrunner", SHOWRUNNER_PROMPT.format(shop=shop, seconds=settings.studio_max_seconds),
                       prompt, STORY_SCHEMA)
+
+
+async def _ad_writer(context: str, previous: dict[str, Any] | None, request: str) -> dict[str, Any] | None:
+    """Сценарий рекламного ролика по фактам о товаре (вместо шоураннера серии)."""
+    settings = get_settings()
+    prompt = f"{context}\n\nКаталог рецептов (id: назначение):\n{shot_recipes.catalog_text('product_demo')}"
+    if previous:
+        story = {k: previous.get(k) for k in AD_STORY_SCHEMA["properties"] if k != "scenes"}
+        story["scenes"] = [{k: s.get(k) for k in AD_BEAT_SCHEMA["properties"]} for s in previous.get("scenes") or []]
+        prompt += f"\n\nПрошлый вариант сценария:\n{_dump(story)}\n\nЧто исправить:\n{request}\n" \
+                  "Перепиши сценарий с учётом этого; удачное сохрани."
+    elif request:
+        prompt += f"\n\nПожелание владельца: {request}"
+    shop = f" {settings.shop_name}" if settings.shop_name else ""
+    story = await _ask("ad_writer", AD_WRITER_PROMPT.format(shop=shop, seconds=settings.studio_max_seconds),
+                       prompt, AD_STORY_SCHEMA)
+    if story:
+        story["format"] = "product_demo"
+    return story
+
+
+async def _ad_context(post: ChannelPost, cast: list[StudioActor], facts: dict[str, Any] | None) -> tuple[str, Any]:
+    """Контекст рекламы: факты о товаре (аналитик по фото и карточке WB — один раз на ролик), актёры, пожелание."""
+    from app.ai import product_analyst
+    from app.services.wb_images import product_photos
+
+    if facts is None and post.product.wb_article:
+        facts = await product_analyst.analyze(post.product, await product_photos(post.product.wb_article, 3))
+    parts = [f"Товар: «{post.product.name}» ({post.product.category})",
+             f"Факты о товаре:\n{product_analyst.facts_text(facts, post.product)}",
+             f"Актёры (slug — имя: характер):\n{studio.cast_text(cast)}"]
+    if post.topic.strip():
+        parts.append(f"Пожелание владельца к ролику: {post.topic.strip()}")
+    return "\n\n".join(parts), facts
 
 
 async def _casting(session: AsyncSession, story: dict[str, Any], cast: list[StudioActor]) -> None:
@@ -384,6 +464,9 @@ def _merge(brief: _Brief, story: dict[str, Any], art: dict[str, Any] | None,
     for i, scene in enumerate(script["scenes"]):
         shot = shots[i] if i < len(shots) else {"shot": "medium", "duration": "8"}
         for field in DIRECTION_FIELDS:
+            # Рецепт рекламной сцены выбирает сценарист (это структура ролика) — режиссёр его не меняет
+            if field == "recipe" and scene.get("recipe"):
+                continue
             scene[field] = shot.get(field, "")
     script.update(look="", costumes={}, avoid=[])
     if art:
@@ -401,11 +484,12 @@ def _merge(brief: _Brief, story: dict[str, Any], art: dict[str, Any] | None,
     return script
 
 
-async def _producer(context: str, script: dict[str, Any], issues: list[str]) -> dict[str, Any] | None:
-    prompt = f"{context}\n\nСценарий серии:\n{_dump(script)}"
+async def _producer(brief: _Brief, script: dict[str, Any], issues: list[str]) -> dict[str, Any] | None:
+    prompt = f"{brief.context}\n\nСценарий {'ролика' if brief.ad else 'серии'}:\n{_dump(script)}"
     if issues:
         prompt += "\n\nАвтоматическая проверка нашла:\n" + "\n".join(f"- {i}" for i in issues)
-    return await _ask("producer", PRODUCER_PROMPT, prompt, VERDICT_SCHEMA, effort="low", max_tokens=4096)
+    system = AD_PRODUCER_PROMPT if brief.ad else PRODUCER_PROMPT
+    return await _ask("producer", system, prompt, VERDICT_SCHEMA, effort="low", max_tokens=4096)
 
 
 def _notes(verdict: dict[str, Any], target: str) -> str:
@@ -425,7 +509,7 @@ async def _one_round(session: AsyncSession, brief: _Brief, story: dict[str, Any]
     missing = len(await studio.missing_portraits(session, script))
     studio.clamp_durations(script, missing)
     issues += studio.budget_issues(script, missing)
-    verdict = await _producer(brief.context, script, issues) or {
+    verdict = await _producer(brief, script, issues) or {
         "score": 0, "verdict": "approve", "strengths": "", "issues": []
     }
     # Проблемы, которые код не смог починить, — тоже в замечания (их видит владелец)
@@ -443,14 +527,22 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
     """
     if post.product is None:
         return None
+    ad = post.kind == "ad"
     cast = await studio.active_cast(session)
-    number = await episode_number(session, post)
-    context = await _context(session, post, cast, number)
+    current = parse_script(post) if request else None
+    facts = None
+    if ad:
+        # Реклама: без библии и номера серии — по фактам о товаре (их разбирают один раз на ролик)
+        number = None
+        context, facts = await _ad_context(post, cast, (current or {}).get("product_facts"))
+    else:
+        number = await episode_number(session, post)
+        context = await _context(session, post, cast, number)
     tracks = await music.library(session)
     brief = _Brief(context=context, style=await studio.get_style(session),
                    product=f"«{post.product.name}» ({post.product.category})",
-                   library=music.library_text(tracks), track_ids={t.id for t in tracks})
-    current = parse_script(post) if request else None
+                   library=music.library_text(tracks), track_ids={t.id for t in tracks}, ad=ad)
+    writer = _ad_writer if ad else _showrunner
     notes: dict[str, str] = {}
     if current and (critic := current.get("critic")):
         # Владелец может сослаться на советы продюсера («перепиши с учётом советов») — агенты их видят
@@ -458,7 +550,7 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
         if story_notes := _notes(critic, "story"):
             request += f"\n\nЗамечания продюсера к этому варианту:\n{story_notes}"
         notes = {"art": _notes(critic, "art"), "direction": _notes(critic, "direction")}
-    story = await _showrunner(brief.context, current, request)
+    story = await writer(brief.context, current, request)
     if story is None:
         return None
 
@@ -467,6 +559,10 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
     for round_no in range(1, MAX_ROUNDS + 1):
         script, verdict, art = await _one_round(session, brief, story, cast, art, notes)
         script["critic"], script["number"] = {**verdict, "rounds": round_no}, number
+        if ad:
+            script["product_facts"] = facts
+            # Товарные кадры — из «чистого» фото карточки WB (без надписей), если AI его нашёл для сайта (#32)
+            script["wb_photo"] = (post.product.site_photo or 1) if post.product.site_photo_clean else 0
         if best is None or verdict["score"] >= best["critic"]["score"]:
             best = script
         approved = verdict["verdict"] == "approve" and not any(i["blocking"] for i in verdict["issues"])
@@ -475,7 +571,7 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
         logger.info("Episode %s: producer returned script (score %s)", post.id, verdict["score"])
         notes = {"art": _notes(verdict, "art"), "direction": _notes(verdict, "direction")}
         if story_notes := _notes(verdict, "story"):
-            story = await _showrunner(brief.context, script, "Продюсер вернул на доработку:\n" + story_notes) or story
+            story = await writer(brief.context, script, "Продюсер вернул на доработку:\n" + story_notes) or story
             # Новый сюжет — арт-директор заново одевает героев
             art = None
     return best if len(best["scenes"]) >= MIN_SCENES else None
