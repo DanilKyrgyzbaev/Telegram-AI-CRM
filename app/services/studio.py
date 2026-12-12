@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.series import LINE_LIMIT, SERIES_TITLE, episode_caption, parse_script
 from app.config import get_settings
 from app.models import AppSetting, ChannelPost, StudioActor, StudioTrack
-from app.services import fal, music, shot_recipes, storyboard, wb_keyframes
+from app.services import fal, music, quality, shot_recipes, storyboard, wb_keyframes
 from app.services.shot_recipes import DURATIONS, SHOTS
 from app.services.broadcasts import utcnow
 from app.services.series_video import FRAME_PRICE, PORTRAIT_PRICE, VIDEO_PRICE_SEC, CastMember, episode_path
@@ -66,7 +66,8 @@ BIBLE_PROMPT_LIMIT = 6000
 # Какие поля сценария можно править руками (владелец в боте, позже — в админке)
 SCENE_FIELDS = ("recipe", "line", "speaker", "characters", "action", "place", "location", "shot", "camera", "lighting",
                 "sound", "duration")
-EPISODE_FIELDS = ("title", "logline", "caption", "outfit", "wearer", "summary", "look", "costumes", "avoid")
+EPISODE_FIELDS = ("title", "logline", "caption", "outfit", "wearer", "summary", "look", "costumes", "avoid",
+                  "quality")
 # В этих статусах сценарий ещё можно менять: после правки серию надо снять заново (снятые сцены не пропадут)
 EDITABLE = ("script_ready", "storyboard", "draft", "failed")
 
@@ -299,7 +300,7 @@ def total_seconds(script: dict[str, Any]) -> int:
 def estimate_cost(script: dict[str, Any], missing: int = 0) -> dict[str, float]:
     """Цена съёмки в долларах. Перерисовки кадров (если вещь не совпала с товаром) — сверху, до +$0.15 за сцену."""
     # Кадры из фото WB (товарные планы, #32) не генерируются — бесплатно
-    frames = sum(1 for s in script.get("scenes") or [] if wb_keyframes.keyframe_source(s, script) == "generated") * FRAME_PRICE
+    frames = sum(1 for s in script.get("scenes") or [] if wb_keyframes.keyframe_source(s, script) == "generated") * quality.frame_price(quality.of(script))
     video = total_seconds(script) * VIDEO_PRICE_SEC
     portraits = missing * PORTRAIT_PRICE
     track = music.MUSIC_PRICE if music.needs_generation(script) else 0.0
@@ -317,11 +318,12 @@ def normalize(script: dict[str, Any], known: set[str]) -> list[str]:
         scene["recipe"] = recipe.id if recipe and fmt in recipe.formats else ""
     # Сцена без реплики допустима только в рецепте без речи (показ товара, деталь)
     scenes = [s for s in script.get("scenes") or [] if (s.get("line") or "").strip() or _silent(s)]
+    max_scenes = quality.of(script).max_scenes
     if len(scenes) < MIN_SCENES:
-        issues.append(f"сцен {len(scenes)}, нужно {MIN_SCENES}–{MAX_SCENES}")
-    if len(scenes) > MAX_SCENES:
-        issues.append(f"сцен {len(scenes)} — оставлены первые {MAX_SCENES}")
-        scenes = scenes[:MAX_SCENES]
+        issues.append(f"сцен {len(scenes)}, нужно {MIN_SCENES}–{max_scenes}")
+    if len(scenes) > max_scenes:
+        issues.append(f"сцен {len(scenes)} — оставлены первые {max_scenes}")
+        scenes = scenes[:max_scenes]
     for n, scene in enumerate(scenes, 1):
         line = (scene.get("line") or "").strip()
         if len(line) > LINE_LIMIT:
@@ -378,11 +380,12 @@ def _silent(scene: dict[str, Any]) -> bool:
 
 
 def clamp_durations(script: dict[str, Any], missing: int = 0) -> None:
-    """Укорачивает сцены (8 → 6 → 4 с), пока серия не уложится в бюджет и длину. Реплики не обрезает."""
-    settings = get_settings()
+    """Укорачивает сцены (8 → 6 → 4 с), пока серия не уложится в смету и длину режима (запас на брак режима
+    остаётся нетронутым). Реплики не обрезает."""
+    mode = quality.of(script)
     scenes = script.get("scenes") or []
-    while (estimate_cost(script, missing)["total"] > settings.studio_budget_usd
-           or total_seconds(script) > settings.studio_max_seconds):
+    while (estimate_cost(script, missing)["total"] > mode.shoot_budget
+           or total_seconds(script) > mode.max_seconds):
         spare = [s for s in scenes if _shorter(s) is not None]
         if not spare:
             return
@@ -399,13 +402,13 @@ def _shorter(scene: dict[str, Any]) -> int | None:
 
 
 def budget_issues(script: dict[str, Any], missing: int = 0) -> list[str]:
-    settings, issues = get_settings(), []
+    mode, issues = quality.of(script), []
     cost = estimate_cost(script, missing)["total"]
-    if cost > settings.studio_budget_usd:
-        issues.append(f"съёмка стоит ${cost:.2f} — дороже бюджета ${settings.studio_budget_usd:.2f}: "
-                      "меньше сцен или короче реплики")
-    if total_seconds(script) > settings.studio_max_seconds:
-        issues.append(f"серия {total_seconds(script)} с — длиннее {settings.studio_max_seconds} с")
+    if cost > mode.shoot_budget:
+        issues.append(f"съёмка стоит ${cost:.2f} — дороже бюджета режима «{mode.title}» ${mode.shoot_budget:.2f}: "
+                      "меньше сцен или короче реплики (или режим дороже)")
+    if total_seconds(script) > mode.max_seconds:
+        issues.append(f"ролик {total_seconds(script)} с — длиннее {mode.max_seconds} с (режим «{mode.title}»)")
     return issues
 
 
@@ -440,8 +443,9 @@ async def script_text(session: AsyncSession, post: ChannelPost) -> str:
     cost = estimate_cost(script, len(missing))
     portraits = f" + портреты {cost['portraits']:.2f}" if missing else ""
     portraits += f" + музыка {cost['music']:.2f}" if cost["music"] else ""
+    mode = quality.of(script)
     lines.append(f"💰 ~${cost['total']:.2f} (кадры {cost['frames']:.2f} + видео {cost['video']:.2f}{portraits}), "
-                 f"{total_seconds(script)} с")
+                 f"{total_seconds(script)} с · режим {mode.label}: потолок ${mode.budget:.0f} с перерисовками")
     if missing:
         lines.append("🖼 Портрет нарисуется перед съёмкой: " + ", ".join(a.name for a in missing))
     issues = blocking_issues(script, len(missing))
@@ -498,9 +502,9 @@ async def remarks(session: AsyncSession, post: ChannelPost) -> list[str]:
     return blocking_issues(script, len(await missing_portraits(session, script))) if script.get("scenes") else []
 
 
-def keyframes_cost(to_draw: int, missing_portraits: int) -> float:
-    """Цена раскадровки: кадры, которых ещё нет (без перерисовок QC), и портреты новых героев."""
-    return to_draw * FRAME_PRICE + missing_portraits * PORTRAIT_PRICE
+def keyframes_cost(to_draw: int, missing_portraits: int, script: dict[str, Any] | None = None) -> float:
+    """Цена раскадровки: кадры, которых ещё нет (без перерисовок QC — они из запаса режима), и портреты."""
+    return to_draw * quality.frame_price(quality.of(script or {})) + missing_portraits * PORTRAIT_PRICE
 
 
 async def shoot_cost(session: AsyncSession, post: ChannelPost) -> float:
@@ -518,6 +522,11 @@ def _value(field: str, value: str, known: set[str]) -> Any:
         if not value.isdigit() or int(value) not in DURATIONS:
             raise ValueError("длительность сцены — 4, 6 или 8 секунд")
         return int(value)
+    if field == "quality":
+        mode = quality.parse(value) or (value if value in quality.IDS else None)
+        if mode is None:
+            raise ValueError("режим — быстрый, стандарт или кино")
+        return mode
     if field == "recipe":
         if value and value not in shot_recipes.REGISTRY:
             raise ValueError(f"неизвестный рецепт «{value}»")
@@ -602,6 +611,9 @@ async def apply_edits(session: AsyncSession, post: ChannelPost, edits: list[tupl
         if scene_no and field == "speaker" and parsed not in target["characters"]:
             target["characters"] = (target["characters"] + [parsed])[-2:]
     if not errors and changed:
+        # Другой режим — другие бюджет и длина: сцены ужимаются под него (реплики не обрезаются)
+        post.quality = script.get("quality", post.quality)
+        clamp_durations(script, len(await missing_portraits(session, script)))
         await save_script(session, post, script)
     return errors
 

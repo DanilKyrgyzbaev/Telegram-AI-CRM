@@ -54,7 +54,6 @@ def _test_db_url() -> str:
 
 @asynccontextmanager
 async def _test_db():
-    from sqlalchemy import text
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     from app.db import Base
@@ -62,8 +61,9 @@ async def _test_db():
     engine = create_async_engine(_test_db_url())
     try:
         async with engine.begin() as conn:
+            # Схема — с нуля по текущим моделям: новые поля появляются в тестовой базе сами
+            await conn.run_sync(Base.metadata.drop_all)
             await conn.run_sync(Base.metadata.create_all)
-            await conn.execute(text("TRUNCATE studio_jobs, channel_posts RESTART IDENTITY CASCADE"))
         yield async_sessionmaker(engine, expire_on_commit=False)
     finally:
         await engine.dispose()

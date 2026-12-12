@@ -85,6 +85,10 @@
         <div class="card-body row g-2">
           <div class="col-md-6"><label class="form-label">Название</label>
             <input class="form-control" name="ep_title" value="{{ script.title }}" {{ ro }}></div>
+          <div class="col-md-6"><label class="form-label">Режим качества</label>
+            <select class="form-select" name="ep_quality" {{ ro }}>
+              {% for m in modes %}<option value="{{ m.id }}" {% if m.id == mode.id %}selected{% endif %}>{{ m.label }} — до ${{ "%.0f"|format(m.budget) }} вместе с перерисовками; до {{ m.max_seconds }} с, {{ m.max_scenes }} сцен</option>{% endfor %}
+            </select></div>
           <div class="col-md-6"><label class="form-label">Кто носит нашу вещь</label>
             <select class="form-select" name="ep_wearer" {{ ro }}>
               {% for a in actors %}<option value="{{ a.slug }}" {% if a.slug == script.wearer %}selected{% endif %}>{{ a.name }}</option>{% endfor %}

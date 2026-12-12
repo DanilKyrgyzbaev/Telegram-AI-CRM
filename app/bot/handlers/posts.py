@@ -9,11 +9,11 @@ from app.config import get_settings
 from app.models import ChannelPost, Product
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import (
-    describe, publish_and_report, restart_episode_script, start_generation, start_shooting, step_cost, step_message,
-    storyboard,
+    describe, publish_and_report, restart_episode_script, send_script_to_admins, start_generation, start_shooting,
+    step_cost, step_message, storyboard,
 )
 from app.services.content_plan import create_daily_drafts, products_by_freshness
-from app.services import keyframes, music, studio
+from app.services import keyframes, music, quality, studio
 from app.services.series_video import delete_episode_files, frame_path
 
 router = Router()
@@ -45,6 +45,11 @@ async def reel_command(message: Message, command: CommandObject, session: AsyncS
     # /reel — Reels о товаре, о котором дольше всего не писали; /reel 12 — о товаре #12;
     # /reel <пожелание> — с пожеланием к сценарию
     args = (command.args or "").strip()
+    # Первое слово может быть режимом качества: /ad быстрый 45, /series кино Аня идёт на свидание
+    first, _, rest = args.partition(" ")
+    mode = quality.parse(first) if first else None
+    if mode:
+        args = rest.strip()
     product, topic = None, ""
     if args.isdigit():
         product = await session.get(Product, int(args))
@@ -98,7 +103,8 @@ async def _start_studio(message: Message, command: CommandObject, session: Async
     if product is None:
         await message.answer("Нет активных товаров с артикулом WB — не во что одеть героев.")
         return
-    post = ChannelPost(kind=kind, topic=topic, product_id=product.id, status="generating")
+    post = ChannelPost(kind=kind, topic=topic, product_id=product.id, status="generating",
+                       quality=mode or quality.DEFAULT)
     session.add(post)
     await session.commit()
     if kind == "ad":
@@ -169,6 +175,22 @@ async def post_fix(callback: CallbackQuery, session: AsyncSession) -> None:
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer("Исправляю…")
     await callback.message.answer(f"🔧 Агенты исправляют замечания продюсера в серии #{post.id} — 1–3 минуты.")
+
+
+@router.callback_query(F.data.startswith("post:q:"))
+async def post_quality(callback: CallbackQuery, session: AsyncSession) -> None:
+    # Режим качества под сценарием: ⚡ быстрый / 🎞 стандарт / 🎬 кино — смета и сцены пересчитываются
+    _, _, post_id, mode = callback.data.split(":")
+    post = await session.get(ChannelPost, int(post_id))
+    if post is None or post.status not in ("script_ready", "storyboard"):
+        await callback.answer("Режим этой серии уже не поменять.", show_alert=True)
+        return
+    if errors := await studio.apply_edits(session, post, [(0, "quality", mode)]):
+        await callback.answer("; ".join(errors)[:190], show_alert=True)
+        return
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.answer(f"Режим: {quality.get(mode).label}")
+    await send_script_to_admins(callback.bot, session, post)
 
 
 @router.callback_query(F.data.startswith("post:shootask:"))

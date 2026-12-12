@@ -28,22 +28,20 @@ from typing import Any, Awaitable, Callable
 from app.ai import qc
 from app.config import get_settings
 from app.models import ChannelPost
-from app.services import fal, music, wb_keyframes
+from app.services import fal, music, quality, wb_keyframes
 from app.services.reel_video import END_SECONDS, FPS, HEIGHT, WIDTH, ReelError, _end_card, _render_lock
 from app.services.wb_images import product_photo, product_photos
 
 logger = logging.getLogger(__name__)
 
 VIDEO_MODEL = "fal-ai/veo3.1/fast/image-to-video"
-# Цены fal.ai в долларах. Кадр и портрет — по самой дорогой модели кадров (Nano Banana Pro), с запасом;
-# секунда видео — Veo 3.1 Fast со звуком, 720p
+# Цены fal.ai в долларах. Кадр — по умолчанию (Nano Banana Pro; цена модели режима — quality.frame_price),
+# портрет — по нему же; секунда видео — Veo 3.1 Fast со звуком, 720p
 FRAME_PRICE = 0.15
 VIDEO_PRICE_SEC = 0.15
 PORTRAIT_PRICE = 0.15
 # Сколько фото товара показать модели: с разных ракурсов она точнее повторяет вещь
 PRODUCT_PHOTOS = 2
-# Сколько раз нарисовать кадр, если QC нашёл брак
-FRAME_ATTEMPTS = 2
 # В каких местах ролика (доля длины) QC берёт кадры
 STILL_POINTS = (0.15, 0.5, 0.9)
 
@@ -108,7 +106,22 @@ def shoot_price(script: dict[str, Any]) -> float:
     """Цена кадров и видео серии без перерисовок и портретов. Кадры из фото WB бесплатные."""
     scenes = script.get("scenes") or []
     generated = sum(1 for s in scenes if wb_keyframes.keyframe_source(s, script) == "generated")
-    return generated * FRAME_PRICE + sum(int(s.get("duration", 8)) for s in scenes) * VIDEO_PRICE_SEC
+    return (generated * quality.frame_price(quality.of(script))
+            + sum(int(s.get("duration", 8)) for s in scenes) * VIDEO_PRICE_SEC)
+
+
+def add_extra(script: dict[str, Any], amount: float) -> None:
+    """Траты на брак (перерисовки кадров, пересъёмки роликов) — отдельно: они идут из запаса режима."""
+    spend = script.setdefault("spend", {})
+    spend["extra"] = round(spend.get("extra", 0.0) + amount, 4)
+
+
+def headroom(script: dict[str, Any]) -> float:
+    """Сколько ещё можно потратить на брак, не выйдя из бюджета режима: бюджет − съёмка по смете − портреты
+    и музыка (уже потрачено) − брак, оплаченный раньше (в прошлых задачах этой серии)."""
+    spend = script.get("spend") or {}
+    used = shoot_price(script) + spend.get("portraits", 0.0) + spend.get("music", 0.0) + spend.get("extra", 0.0)
+    return max(0.0, quality.of(script).budget - used)
 
 
 @dataclass
@@ -118,11 +131,24 @@ class _Shoot:
     script: dict[str, Any]
     cast: dict[str, CastMember]
     photos: list[bytes]
-    # Деньги, которые ещё можно потратить на пересъёмку бракованных роликов, не выходя из бюджета серии
+    # Деньги, которые ещё можно потратить на брак (перерисовки, пересъёмки), не выходя из бюджета режима
     headroom: float
     # «Чистое» фото товара без надписей — из него собираются товарные кадры (#32)
     hero: bytes | None = None
     report: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def mode(self) -> quality.QualityMode:
+        return quality.of(self.script)
+
+    def take(self, amount: float) -> bool:
+        """Списать из запаса на брак. False — запаса не хватает (перерисовки/пересъёмки не будет).
+        Списывается до await — параллельные сцены не потратят запас дважды."""
+        if amount > self.headroom:
+            return False
+        self.headroom -= amount
+        add_extra(self.script, amount)
+        return True
 
     def spent(self, n: int, kind: str, amount: float) -> None:
         """Реальные траты на fal.ai (по попыткам, с перерисовками и пересъёмками) — в script["spend"]."""
@@ -188,7 +214,7 @@ def _frame_key(shoot: _Shoot, scene: dict[str, Any], first: str) -> str:
         return _fingerprint("wb_photo", shoot.script.get("wb_photo"), scene.get("recipe"))
     people = [(c, shoot.cast[c].appearance, _portrait_id(shoot.cast[c])) for c in scene["characters"]
               if c in shoot.cast]
-    return _fingerprint(get_settings().studio_image_model, scene.get("place"), scene.get("location"),
+    return _fingerprint(quality.image_model(shoot.mode), scene.get("place"), scene.get("location"),
                         scene.get("action"), scene.get("shot"), scene.get("lighting"), people,
                         shoot.script.get("outfit"), shoot.wears(scene), shoot.script.get("look"), shoot.others(scene),
                         shoot.avoid(), _prompts(scene).get("keyframe"), first)
@@ -257,7 +283,7 @@ async def _draw(shoot: _Shoot, scene: dict[str, Any], previous: bytes | None, fi
         images.append(fal.data_uri(previous))
         refs.append(f"image {len(images)} — previous shot of this episode: keep the characters' looks, outfits "
                     "and color grading")
-    model = get_settings().studio_image_model
+    model = quality.image_model(shoot.mode)
     # Без единого образца (например, в первой сцене один герой без портрета) — рисуем с нуля
     endpoint, extra = (f"{model}/edit", {"image_urls": images}) if images else (model, {})
     result = await fal.run(endpoint, {
@@ -283,20 +309,27 @@ async def _frame(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any], previ
         return frame
     product = shoot.photos[0] if shoot.wears(scene) and scene.get("shot") not in UNCHECKED_SHOTS else None
     record, verdict, first_problems = shoot.restart(n, "frame"), None, ""
-    for attempt in range(FRAME_ATTEMPTS):
+    mode, price = shoot.mode, quality.frame_price(shoot.mode)
+    for attempt in range(mode.frame_attempts):
+        # Перерисовка — только из запаса режима на брак: итог не выйдет за бюджет
+        if attempt and not shoot.take(price):
+            record["notes"].append("кадр: на перерисовку не хватило запаса бюджета")
+            break
+        if attempt:
+            record["frame_redraws"] += 1
         # Первая попытка — с пожеланием владельца (если он отклонил прошлый кадр), следующие — с подсказкой QC
         frame = await _draw(shoot, scene, previous, verdict.fix if verdict else note)
-        shoot.spent(n, "frames", FRAME_PRICE)
+        shoot.spent(n, "frames", price)
         verdict = await qc.check_keyframe(frame, shoot.describe(scene), shoot.portraits(scene), product)
         if verdict.ok:
             break
         logger.warning("Episode frame %s rejected by QC: %s", path, verdict.summary())
         first_problems = first_problems or verdict.summary()
-        if attempt < FRAME_ATTEMPTS - 1:
-            record["frame_redraws"] += 1
     if not verdict.ok:
-        if verdict.garment:
-            raise EpisodeError(f"на кадре сцены {n} вещь не похожа на товар ({verdict.summary()})")
+        # Вещь не как на товаре — всегда брак; лицо не как на портрете — брак в кинематографичном режиме
+        if verdict.garment or (mode.face_blocking and verdict.face):
+            raise EpisodeError(f"на кадре сцены {n} брак после {record['frame_redraws'] + 1} попыток: "
+                               f"{verdict.summary()}")
         record["notes"].append(f"кадр: {verdict.summary()}")
     elif first_problems:
         record["fixed"].append(f"кадр: {first_problems}")
@@ -379,14 +412,15 @@ async def _clip(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any], frame:
     product = shoot.photos[0] if shoot.wears(scene) and scene.get("shot") not in UNCHECKED_SHOTS else None
     record = shoot.restart(n, "clip")
     clip = await _generate_clip(shoot, path, n, scene, frame, "")
-    if stills := await _stills(clip, path):
+    # Быстрый режим ролики не проверяет — экономит время и Claude
+    if shoot.mode.check_clips and (stills := await _stills(clip, path)):
         verdict = await qc.check_clip(stills, shoot.describe(scene), shoot.portraits(scene), product)
         if not verdict.ok:
             logger.warning("Episode clip %s rejected by QC: %s", path, verdict.summary())
             cost = duration * VIDEO_PRICE_SEC
-            if cost <= shoot.headroom:
-                # Запас списывается до await — параллельные сцены не потратят его дважды
-                shoot.headroom -= cost
+            if not shoot.mode.clip_retakes:
+                record["notes"].append(f"ролик: {verdict.summary()} — в этом режиме ролики не переснимаются")
+            elif shoot.take(cost):
                 record["clip_retakes"] += 1
                 clip = await _generate_clip(shoot, path, n, scene, frame, verdict.fix)
                 retake = await qc.check_clip(await _stills(clip, path), shoot.describe(scene),
@@ -468,8 +502,7 @@ async def _nothing(stage: str) -> None:
 
 
 def _shoot_for(script: dict[str, Any], cast: dict[str, CastMember], photos: list[bytes]) -> _Shoot:
-    return _Shoot(script=script, cast=cast, photos=photos,
-                  headroom=max(0.0, get_settings().studio_budget_usd - shoot_price(script)),
+    return _Shoot(script=script, cast=cast, photos=photos, headroom=headroom(script),
                   # Отчёт по сценам, снятым в прошлый раз (досъёмка), сохраняется
                   report=dict(script.get("qc") or {}))
 

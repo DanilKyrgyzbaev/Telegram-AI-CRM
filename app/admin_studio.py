@@ -21,13 +21,13 @@ from app.ai import owner, prompter
 from app.ai.series import parse_script
 from app.db import SessionLocal
 from app.models import ChannelPost, Product, StudioActor, StudioMessage, StudioTrack
-from app.services import fal, jobs, keyframes, music, shot_recipes, studio
+from app.services import fal, jobs, keyframes, music, quality, shot_recipes, studio, wb_keyframes
 from app.config import get_settings
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import (
     STATUS_LABELS, restart_episode_script, start_generation, start_shooting, step_cost, step_message, storyboard,
 )
-from app.services.series_video import FRAME_PRICE, VIDEO_PRICE_SEC, delete_episode_files, episode_path, frame_path
+from app.services.series_video import VIDEO_PRICE_SEC, delete_episode_files, episode_path, frame_path
 
 TABS = {"episodes": "🎞 Серии", "chat": "💬 Чат со студией", "cast": "🎭 Актёры", "music": "🎵 Музыка",
         "bible": "📖 Библия и стиль"}
@@ -131,7 +131,8 @@ class StudioView(BaseView):
             select(Product).where(Product.is_active, Product.wb_article.is_not(None)).order_by(Product.name)
         ))
         busy = any(p.status in ("generating", "shooting") for p in posts)
-        return {"rows": rows, "products": products, "refresh": REFRESH_SECONDS if busy else 0}
+        return {"rows": rows, "products": products, "refresh": REFRESH_SECONDS if busy else 0,
+                "modes": [quality.get(i) for i in quality.IDS]}
 
     async def _episode_context(self, session: AsyncSession, post: ChannelPost) -> dict[str, Any]:
         script = parse_script(post)
@@ -146,6 +147,7 @@ class StudioView(BaseView):
             "missing": missing, "actors": actors, "names": {a.slug: a.name for a in actors},
             "shots": studio.SHOTS, "shot_labels": studio.SHOT_LABELS, "durations": studio.DURATIONS,
             "recipes": shot_recipes.for_format(script.get("format", "series")),
+            "modes": [quality.get(i) for i in quality.IDS], "mode": quality.of(script),
             "editable": post.status in studio.EDITABLE and bool(script.get("scenes")),
             "can_shoot": post.status in ("script_ready", "storyboard", "failed") and bool(script.get("scenes")),
             "can_publish": post.status == "draft" and episode_path(post).exists(),
@@ -176,7 +178,8 @@ class StudioView(BaseView):
                 **state, "label": keyframes.LABELS[state["status"]],
                 "image": f"/media/episodes/{post.id}/frames/{state['key']}.jpg?v={int(path.stat().st_mtime)}"
                          if state["key"] in drawn else None,
-                "estimate": FRAME_PRICE + int(scene.get("duration", 8)) * VIDEO_PRICE_SEC,
+                "estimate": (quality.frame_price(quality.of(script)) if wb_keyframes.keyframe_source(scene, script)
+                             == "generated" else 0.0) + int(scene.get("duration", 8)) * VIDEO_PRICE_SEC,
                 "spent": spend.get(str(state["n"]), 0.0),
             })
         ready = keyframes.all_approved(script, keys, drawn)
@@ -244,7 +247,8 @@ class StudioView(BaseView):
         if product is None or not product.wb_article:
             return _url("episodes", err="Выберите товар с артикулом WB")
         kind = "ad" if form.get("kind") == "ad" else "episode"
-        post = ChannelPost(kind=kind, status="generating", product_id=product.id,
+        mode = str(form.get("quality", "")) if form.get("quality") in quality.IDS else quality.DEFAULT
+        post = ChannelPost(kind=kind, status="generating", product_id=product.id, quality=mode,
                            topic=str(form.get("wish", "")).strip())
         session.add(post)
         await session.commit()

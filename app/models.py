@@ -179,6 +179,8 @@ class ChannelPost(Base):
     product_id: Mapped[int | None] = mapped_column(ForeignKey("products.id", ondelete="SET NULL"))
     discount_id: Mapped[int | None] = mapped_column(ForeignKey("discounts.id", ondelete="SET NULL"))
     text: Mapped[str] = mapped_column(Text, default="", server_default="")  # HTML-разметка Telegram
+    # Режим качества серии или ролика (app/services/quality.py): fast, standard, cinematic
+    quality: Mapped[str] = mapped_column(String(16), default="standard", server_default="standard")
     # Серия AI-сериала (kind="episode"): сценарий в JSON — номер, сцены, реплики (app/ai/series.py)
     script: Mapped[str] = mapped_column(Text, default="", server_default="")
     # generating → draft → scheduled → publishing → published | failed

@@ -62,6 +62,10 @@ class Verdict:
     def garment(self) -> bool:
         return any(p["type"] == "garment" for p in self.problems)
 
+    @property
+    def face(self) -> bool:
+        return any(p["type"] == "face" for p in self.problems)
+
     def summary(self) -> str:
         return "; ".join(f"{PROBLEM_LABELS.get(p['type'], p['type'])}: {p['text']}" for p in self.problems)
 
