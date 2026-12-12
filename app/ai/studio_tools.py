@@ -14,10 +14,11 @@ from app.ai.tooling import tool
 from app.models import ChannelPost, StudioActor
 import json
 
-from app.services import fal, jobs, keyframes, music, studio
+from app.services import ab_variants, fal, jobs, keyframes, music, studio
 from app.services.series_video import frame_path
 from app.services.channel_posts import (
-    STATUS_LABELS, restart_episode_script, start_shooting, step_cost, step_message, storyboard,
+    STATUS_LABELS, choose_variant, restart_episode_script, start_shooting, start_variants, step_cost, step_message,
+    storyboard,
 )
 from app.services.studio import PORTRAIT_PRICE
 
@@ -53,6 +54,13 @@ STUDIO_TOOLS = [
          {"post_id": EPISODE_ID, "action": {"type": "string", "enum": ["status", "approve_all", "approve", "reject"]},
           "scene": {"type": "integer", "description": "Номер сцены (для approve / reject), иначе 0"},
           "note": {"type": "string", "description": "Пожелание к перерисовке или пустая строка"}}),
+    tool("ab_variants", "A/B-варианты снятого черновика (бесплатно: собираются из уже снятых сцен, другой порядок, "
+         "крючок первые секунды и подпись). status — показать варианты и что куда уходит; make — собрать B и C "
+         "(1–3 минуты, придут владельцу); choose — какой вариант в Telegram и в Instagram (A, B или C; пустая строка — "
+         "не менять). Публикует потом publish_post.",
+         {"post_id": EPISODE_ID, "action": {"type": "string", "enum": ["status", "make", "choose"]},
+          "telegram": {"type": "string", "enum": ["A", "B", "C", ""]},
+          "instagram": {"type": "string", "enum": ["A", "B", "C", ""]}}),
     tool("list_actors", "Актёры сериала: slug, имя, роль, характер, есть ли портрет.", {}, strict=False),
     tool("update_actor", "Добавляет актёра или меняет существующего (по slug). Пустая строка — поле не менять. "
          "appearance и voice — по-английски (их читает видеомодель), personality — по-русски. "
@@ -134,6 +142,23 @@ async def run_studio_tool(name: str, args: dict[str, Any], session: AsyncSession
 
     if name == "review_keyframes":
         return await _review_keyframes(session, args)
+
+    if name == "ab_variants":
+        post = await _episode(session, args.get("post_id"))
+        if post is None:
+            return "Такой серии или ролика студии нет."
+        if args.get("action") == "make":
+            if reason := await start_variants(session, post):
+                return f"Нельзя: {reason}."
+            return "Собираю варианты B и C из снятых сцен (бесплатно, 1–3 минуты) — пришлю владельцу на выбор."
+        if args.get("action") == "choose":
+            try:
+                chosen = await choose_variant(session, post, args.get("telegram") or None,
+                                              args.get("instagram") or None)
+            except ValueError as e:
+                return f"Нельзя: {e}."
+            return f"Запомнил: Telegram — вариант {chosen['telegram']}, Instagram — вариант {chosen['instagram']}."
+        return ab_variants.text(parse_script(post)) or "Вариантов пока нет (action=make — собрать)."
 
     if name == "list_actors":
         actors = await session.scalars(select(StudioActor).order_by(StudioActor.role, StudioActor.id))

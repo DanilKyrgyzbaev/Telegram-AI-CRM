@@ -211,6 +211,36 @@
     </div>
     {% endif %}
 
+    {% if variants %}
+    <div class="card mb-3">
+      <div class="card-header"><h3 class="card-title">🧪 A/B-варианты</h3></div>
+      <div class="card-body p-2">
+        <div class="row g-2">
+          {% for v in variants %}
+          <div class="col-4">
+            <video src="{{ v.url }}" controls playsinline preload="metadata" class="w-100 rounded"></video>
+            <div class="small mt-1"><b>{{ v.id }}</b> — {{ v.idea }}</div>
+            {% if v.hook %}<div class="small text-muted">«{{ v.hook }}»</div>{% endif %}
+            {% for p in v.where %}<span class="badge bg-green-lt">{{ platform_labels[p] }}</span> {% endfor %}
+          </div>
+          {% endfor %}
+        </div>
+        {% if post.status == "draft" %}
+        <form method="POST" class="row g-2 mt-2">
+          <input type="hidden" name="action" value="ab_choose">
+          {% for p, label in platform_labels.items() %}
+          <div class="col-6"><label class="form-label small">{{ label }}</label>
+            <select class="form-select form-select-sm" name="{{ p }}">
+              {% for v in variants %}<option value="{{ v.id }}" {{ "selected" if ab_choice[p] == v.id else "" }}>{{ v.id }}</option>{% endfor %}
+            </select></div>
+          {% endfor %}
+          <div class="col-12"><button class="btn btn-sm btn-outline-primary w-100">Сохранить выбор</button></div>
+        </form>
+        {% endif %}
+      </div>
+    </div>
+    {% endif %}
+
     <div class="card mb-3">
       <div class="card-header"><h3 class="card-title">Действия</h3></div>
       <div class="card-body d-grid gap-2">
@@ -240,6 +270,12 @@
             {% else %}🎬 {% if post.status == "failed" %}Доснять{% else %}Оживить кадры{% endif %}{% endif %}
             {% if blocking and next_step == "frames" and not any_drawn %}, несмотря на замечания{% endif %}
             (~${{ "%.2f"|format(step_cost) }})</button>
+        </form>
+        {% endif %}
+        {% if can_publish %}
+        <form method="POST">
+          <input type="hidden" name="action" value="ab_make">
+          <button class="btn btn-outline-secondary w-100">🧪 {% if variants %}Собрать A/B-варианты заново{% else %}A/B-варианты (бесплатно){% endif %}</button>
         </form>
         {% endif %}
         {% if can_publish and not final_blocking %}

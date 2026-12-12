@@ -28,7 +28,7 @@ from typing import Any, Awaitable, Callable
 from app.ai import qc
 from app.config import get_settings
 from app.models import ChannelPost
-from app.services import assembly, fal, music, quality, wb_keyframes
+from app.services import ab_variants, assembly, fal, music, quality, wb_keyframes
 from app.services.reel_video import END_SECONDS, FPS, HEIGHT, WIDTH, ReelError, _end_card, _render_lock
 from app.services.wb_images import product_photo, product_photos
 
@@ -98,6 +98,7 @@ def delete_parts(post: ChannelPost) -> None:
 
 def delete_episode_files(post: ChannelPost) -> None:
     episode_path(post).unlink(missing_ok=True)
+    delete_variants(post)
     delete_parts(post)
 
 
@@ -521,6 +522,61 @@ async def _add_music(script: dict[str, Any], video: Path) -> None:
     mixed.replace(video)
 
 
+async def _assemble(post: ChannelPost, script: dict[str, Any], folder: Path, clips: list[Path], output: Path,
+                    photo: bytes) -> None:
+    """Монтаж готовых роликов сцен в один ролик: текст поверх и стыки (assembly), карточка, музыка.
+    По одной сцене за раз и под общим замком — сервер с 1 ГБ памяти."""
+    product = post.product
+    async with _render_lock:
+        _end_card(photo, product.name, product.price, product.wb_article,
+                  offer=str(script.get("offer") or "")[:60]).save(folder / "end.jpg", quality=92)
+        partial = output.with_name(f"{output.name}.{os.getpid()}.part")
+        # Монтаж: субтитры, титр, плашки и мягкие стыки ставит код (assembly), длина сцен — по самим роликам
+        durations = [await music.media_duration(p) for p in clips]
+        for step in _ffmpeg_steps(folder, clips, partial, durations, assembly.plan(script)):
+            process = await asyncio.create_subprocess_exec(
+                *step, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await process.communicate()
+            if process.returncode != 0:
+                partial.unlink(missing_ok=True)
+                logger.error("ffmpeg failed for episode %s: %s", post.id, stderr.decode(errors="replace")[-2000:])
+                raise EpisodeError("ffmpeg не смог склеить серию")
+        await _add_music(script, partial)
+        # Переименование атомарно: Instagram и бот не увидят недописанный файл
+        partial.rename(output)
+
+
+def variant_path(post: ChannelPost, letter: str) -> Path:
+    """Видео A/B-варианта (#35). У варианта A своего файла нет — это сама серия."""
+    return episode_path(post) if letter == "A" else episodes_dir() / f"{post.id}-{letter}.mp4"
+
+
+def delete_variants(post: ChannelPost, keep: tuple[str, ...] = ()) -> None:
+    """Удаляет файлы вариантов B, C (кроме keep) — ролик пересняли или вариант не пригодился."""
+    for letter in ab_variants.LETTERS[1:]:
+        if letter not in keep:
+            variant_path(post, letter).unlink(missing_ok=True)
+
+
+async def render_variant(post: ChannelPost, script: dict[str, Any], cast: dict[str, CastMember],
+                         variant: dict[str, Any]) -> Path:
+    """Собирает A/B-вариант из уже снятых роликов сцен — без генераторов (бесплатно). EpisodeError — роликов нет."""
+    clips = clip_paths(post, script, cast)
+    if missing := [n for n, p in enumerate(clips, 1) if not p.exists()]:
+        raise EpisodeError("нет снятых роликов сцен " + ", ".join(map(str, missing)) + " — переснимите серию")
+    photos = await _product_photos(post, script)
+    work = parts_dir(post) / f"ab-{variant['id']}"
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        output = variant_path(post, variant["id"])
+        await _assemble(post, ab_variants.variant_script(script, variant), work,
+                        [clips[n - 1] for n in variant["order"]], output, photos[0])
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return output
+
+
 def _raise_first_error(post: ChannelPost, results: list[Any]) -> None:
     for result in results:
         if isinstance(result, fal.FalError) and result.transient:
@@ -627,7 +683,7 @@ async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[s
     """Оживляет одобренные ключевые кадры (Veo), склеивает серию и заменяет ею готовое видео. Кадры здесь
     не рисуются: нет кадра сцены — EpisodeError (сначала раскадровка и её одобрение). Снятые ролики остаются
     в папке серии для повторной попытки. Отчёт QC дописывается в script["qc"]."""
-    product, scenes = post.product, script.get("scenes") or []
+    scenes = script.get("scenes") or []
     photos = await _product_photos(post, script)
     folder = parts_dir(post)
     folder.mkdir(parents=True, exist_ok=True)
@@ -646,26 +702,8 @@ async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[s
     )
     _raise_first_error(post, clips)
 
-    output = episode_path(post)
     await on_stage("assembly")
-    async with _render_lock:
-        _end_card(photos[0], product.name, product.price, product.wb_article,
-                  offer=str(script.get("offer") or "")[:60]).save(folder / "end.jpg", quality=92)
-        partial = output.with_name(f"{output.name}.{os.getpid()}.part")
-        # Монтаж: субтитры, титр, плашки и мягкие стыки ставит код (assembly), длина сцен — по самим роликам
-        durations = [await music.media_duration(p) for p in clip_paths]
-        for step in _ffmpeg_steps(folder, clip_paths, partial, durations, assembly.plan(script)):
-            process = await asyncio.create_subprocess_exec(
-                *step, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await process.communicate()
-            if process.returncode != 0:
-                partial.unlink(missing_ok=True)
-                logger.error("ffmpeg failed for episode %s: %s", post.id, stderr.decode(errors="replace")[-2000:])
-                raise EpisodeError("ffmpeg не смог склеить серию")
-        await _add_music(script, partial)
-        # Переименование атомарно: Instagram и бот не увидят недописанный файл
-        partial.rename(output)
+    await _assemble(post, script, folder, clip_paths, episode_path(post), photos[0])
     # В папке остаются только кадры и ролики этого сценария — для правок до публикации
     keep = set(frame_paths) | set(clip_paths)
     for file in folder.iterdir():
