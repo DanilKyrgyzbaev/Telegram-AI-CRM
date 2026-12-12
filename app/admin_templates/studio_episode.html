@@ -107,6 +107,19 @@
                 <input class="form-control" name="s{{ n }}_lighting" value="{{ s.lighting }}" {{ ro }}></div>
               <div class="col-md-6"><label class="form-label">Звуки сцены (без музыки)</label>
                 <input class="form-control" name="s{{ n }}_sound" value="{{ s.sound }}" {{ ro }}></div>
+              {% if s.prompts %}
+              <div class="col-12">
+                <div class="border rounded p-2 bg-light small">
+                  <div class="fw-bold mb-1">✍️ Промпты для генераторов
+                    {% if fresh[loop.index0] %}<span class="badge bg-green-lt">актуальны</span>
+                    {% else %}<span class="badge bg-yellow-lt">сцену поправили — перепишутся перед съёмкой</span>{% endif %}
+                  </div>
+                  <div><b>Кадр:</b> {{ s.prompts.keyframe }}</div>
+                  <div><b>Движение:</b> {{ s.prompts.motion }}</div>
+                  <div><b>Звуки:</b> {{ s.prompts.sfx }}</div>
+                </div>
+              </div>
+              {% endif %}
             </div>
           </details>
         </div>
@@ -132,10 +145,29 @@
     <div class="card mb-3">
       <div class="card-header"><h3 class="card-title">Действия</h3></div>
       <div class="card-body d-grid gap-2">
+        {% if editable %}
+        <form method="POST">
+          <input type="hidden" name="action" value="prompts">
+          <button class="btn btn-outline-secondary w-100">✍️ Подготовить промпты (посмотреть до съёмки)</button>
+        </form>
+        {% endif %}
+        {% if editable and (blocking or tips) %}
+        <form method="POST">
+          <input type="hidden" name="action" value="fix">
+          <button class="btn {% if blocking %}btn-warning{% else %}btn-outline-warning{% endif %} w-100">
+            🔧 Исправить замечания продюсера (бесплатно)</button>
+        </form>
+        {% endif %}
         {% if can_shoot %}
-        <form method="POST" onsubmit="return confirm('Снимать серию за ~${{ '%.2f'|format(cost.total) }}? Деньги спишутся с fal.ai.')">
+        {% set ask = "Снимать серию за ~$" ~ "%.2f"|format(cost.total) ~ "? Деньги спишутся с fal.ai." %}
+        {% if blocking and post.status != "failed" %}
+          {% set ask = "Продюсер против: замечаний — " ~ blocking|length ~ ". Кадры с ними, скорее всего, выйдут с браком. Всё равно снимать за ~$" ~ "%.2f"|format(cost.total) ~ "?" %}
+        {% endif %}
+        <form method="POST" onsubmit="return confirm({{ ask|tojson|forceescape }})">
           <input type="hidden" name="action" value="shoot">
-          <button class="btn btn-success w-100">🎬 {% if post.status == "failed" %}Доснять{% else %}Снимать{% endif %} (~${{ "%.2f"|format(cost.total) }})</button>
+          <button class="btn {% if blocking and post.status != 'failed' %}btn-outline-success{% else %}btn-success{% endif %} w-100">
+            🎬 {% if post.status == "failed" %}Доснять{% elif blocking %}Снимать, несмотря на замечания{% else %}Снимать{% endif %}
+            (~${{ "%.2f"|format(cost.total) }})</button>
         </form>
         {% endif %}
         {% if can_publish %}

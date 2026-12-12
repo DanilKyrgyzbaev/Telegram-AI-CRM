@@ -1,6 +1,6 @@
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -141,6 +141,39 @@ async def post_rewrite(callback: CallbackQuery, session: AsyncSession) -> None:
     await callback.message.edit_reply_markup(reply_markup=None)
     await callback.answer("Пишу новый вариант…")
     start_generation(post.id)
+
+
+@router.callback_query(F.data.startswith("post:fix:"))
+async def post_fix(callback: CallbackQuery, session: AsyncSession) -> None:
+    # Агенты исправляют замечания продюсера (бесплатно) — новый вариант придёт на одобрение
+    post = await session.get(ChannelPost, int(callback.data.rsplit(":", 1)[1]))
+    if post is None or not await restart_episode_script(session, post, studio.FIX_REQUEST):
+        await callback.answer("Эту серию сейчас нельзя переписать.", show_alert=True)
+        return
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.answer("Исправляю…")
+    await callback.message.answer(f"🔧 Агенты исправляют замечания продюсера в серии #{post.id} — 1–3 минуты.")
+
+
+@router.callback_query(F.data.startswith("post:shootask:"))
+async def post_shoot_ask(callback: CallbackQuery, session: AsyncSession) -> None:
+    # Продюсер против — переспрашиваем перед платной съёмкой
+    post = await session.get(ChannelPost, int(callback.data.rsplit(":", 1)[1]))
+    if post is None or post.status != "script_ready":
+        await callback.answer("Эту серию сейчас нельзя снимать.", show_alert=True)
+        return
+    issues = await studio.remarks(session, post)
+    cost = await studio.shoot_cost(session, post)
+    await callback.answer()
+    listed = "\n".join(f"• {i}" for i in issues)[:3000]
+    await callback.message.answer(
+        f"⚠️ Продюсер против съёмки серии #{post.id}:\n{listed}"
+        "\n\nКадры с этим, скорее всего, выйдут с браком, и QC будет перерисовывать их за деньги. Точно снимать?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"✅ Да, снимать (~${cost:.2f})", callback_data=f"post:shoot:{post.id}")],
+            [InlineKeyboardButton(text="🔧 Сначала исправить замечания", callback_data=f"post:fix:{post.id}")],
+        ]),
+    )
 
 
 @router.callback_query(F.data.startswith("post:shoot:"))
