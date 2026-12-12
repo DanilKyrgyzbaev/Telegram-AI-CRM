@@ -8,23 +8,28 @@ app/services/channel_posts.py), поэтому статусы и проверк�
 from typing import Any
 from urllib.parse import urlencode
 
+from aiogram import Bot
 from sqladmin import BaseView, expose
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import FormData, UploadFile
 from starlette.requests import Request
 from starlette.responses import RedirectResponse, Response
 
+from app.ai import owner
 from app.ai.series import parse_script
 from app.db import SessionLocal
-from app.models import ChannelPost, Product, StudioActor, StudioTrack
+from app.models import ChannelPost, Product, StudioActor, StudioMessage, StudioTrack
 from app.services import fal, music, studio
 from app.config import get_settings
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import STATUS_LABELS, restart_episode_script, start_generation, start_shooting
 from app.services.series_video import delete_episode_files, episode_path
 
-TABS = {"episodes": "🎞 Серии", "cast": "🎭 Актёры", "music": "🎵 Музыка", "bible": "📖 Библия и стиль"}
+TABS = {"episodes": "🎞 Серии", "chat": "💬 Чат со студией", "cast": "🎭 Актёры", "music": "🎵 Музыка",
+        "bible": "📖 Библия и стиль"}
+# Сколько последних реплик показывать в чате
+CHAT_SHOWN = 60
 # Пока серия пишется или снимается, страница обновляется сама — видно, когда всё готово
 REFRESH_SECONDS = 10
 # Портрет, который загружает владелец, — не больше (в байтах)
@@ -85,6 +90,10 @@ class StudioView(BaseView):
                 ))
                 context.update(actors=actors, portrait=_portrait_url, portrait_price=studio.PORTRAIT_PRICE)
                 template = "studio_cast.html"
+            elif tab == "chat":
+                context.update(messages=await owner.history(session, CHAT_SHOWN),
+                               time=lambda value: format_local(value, "%d.%m %H:%M"))
+                template = "studio_chat.html"
             elif tab == "music":
                 context.update(tracks=await music.library(session, active_only=False), price=music.MUSIC_PRICE,
                                model=get_settings().studio_music_model)
@@ -159,6 +168,8 @@ class StudioView(BaseView):
             return await self._cast_action(session, action, form)
         if tab == "music":
             return await self._music_action(session, action, form)
+        if tab == "chat":
+            return await self._chat_action(session, action, form)
         if tab == "bible" and action in ("save", "save_style"):
             text = str(form.get("text", "")).strip()
             if not text:
@@ -277,3 +288,19 @@ class StudioView(BaseView):
             await session.commit()
             return _url("music", msg=f"Трек «{track.title}» сохранён")
         return _url("music")
+
+    async def _chat_action(self, session: AsyncSession, action: str, form: FormData) -> str:
+        if action == "clear":
+            await session.execute(delete(StudioMessage))
+            await session.commit()
+            return _url("chat", msg="История очищена — помощник начнёт разговор с чистого листа")
+        text = str(form.get("text", "")).strip()
+        if not text:
+            return _url("chat")
+        # Тот же помощник, что в Telegram: инструменты студии могут отправлять сообщения в бот — нужен свой Bot
+        bot = Bot(get_settings().bot_token)
+        try:
+            await owner.reply(session, bot, text, source="admin")
+        finally:
+            await bot.session.close()
+        return _url("chat")

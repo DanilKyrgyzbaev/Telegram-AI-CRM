@@ -17,9 +17,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.manager import client
 from app.ai.studio_tools import STUDIO_TOOL_NAMES, STUDIO_TOOLS, run_studio_tool
-from app.ai.tooling import tool
+from app.ai.tooling import STRICT_LIMIT, tool
 from app.config import get_settings
-from app.models import ChannelPost, Product
+from app.models import ChannelPost, Product, StudioMessage
 from app.services import dashboard
 from app.services.broadcasts import format_local, local_tz, utcnow
 from app.services.channel_posts import KIND_LABELS, STATUS_LABELS, start_generation
@@ -58,7 +58,8 @@ SYSTEM_PROMPT = """Ты — помощник владельца магазина
   Просьбы изменить сюжет или настроение — revise_script; точечные правки (реплика, план, длительность, кто носит
   вещь, образ, костюмы, «избегать») — edit_script. Актёры — list_actors / update_actor / remove_actor; библия
   и стиль сериала — get_bible / edit_bible; музыка — list_music / set_music / generate_music (платно,
-  только по прямой просьбе). Свой mp3 владелец может просто прислать в чат — он попадёт в библиотеку.
+  только по прямой просьбе). Свой mp3 владелец может просто прислать в чат — он попадёт в библиотеку;
+  фото с подписью «актёр <имя>» станет портретом актёра.
 - Платно только approve_shooting (съёмка до ${budget:.0f}) и redraw_portrait (~${portrait:.2f}): вызывай их, только если владелец прямо
   просит снимать конкретную серию или перерисовать портрет, и назови цену.
 - Черновики готовятся в фоне и приходят владельцу отдельными сообщениями с кнопками — так и скажи, текст за AI не пересказывай.
@@ -76,7 +77,7 @@ POST_ID = {"type": "integer", "description": "Номер поста (#)"}
 
 TOOLS = [
     tool("find_products", "Ищет товары каталога по словам в названии или категории. Пустой запрос — весь каталог.",
-          {"query": {"type": "string"}}),
+          {"query": {"type": "string"}}, strict=False),
     tool("create_post", "Черновик поста в Telegram-канал и Instagram: AI напишет текст по заданию.",
           {"task": {"type": "string", "description": "О чём пост, своими словами владельца"},
            "product_id": {"type": "integer", "description": "Номер товара (#) из find_products; 0 — пост без товара"}}),
@@ -88,19 +89,18 @@ TOOLS = [
           f"владельцу на одобрение. Снимать (платно, до ${get_settings().studio_budget_usd:.0f}) — отдельно, "
           "approve_shooting.",
           {"product_id": PRODUCT_ID, "wish": {"type": "string", "description": "Пожелание к сюжету или пустая строка"}}),
-    tool("prepare_today_plan", "Готовит черновики на сегодня по контент-плану (пост, сторис, Reels).", {}),
+    tool("prepare_today_plan", "Готовит черновики на сегодня по контент-плану (пост, сторис, Reels).", {}, strict=False),
     tool("list_posts", "Последние посты, сторис и Reels: номер, тип, статус, о чём, когда.",
-          {"limit": {"type": "integer", "description": "Сколько показать, 1–20"}}),
+          {"limit": {"type": "integer", "description": "Сколько показать, 1–20"}}, strict=False),
     tool("rewrite_post", "AI заново пишет черновик (или пост с ошибкой) с учётом пожелания.",
           {"post_id": POST_ID, "wish": {"type": "string", "description": "Что изменить или пустая строка"}}),
     tool("publish_post", "Публикует черновик сейчас (канал, Instagram). Только по прямой просьбе владельца.",
           {"post_id": POST_ID}),
-    tool("stats", "Статистика CRM: новые клиенты, сообщения, сканы QR, посты, промокод.", {}),
+    tool("stats", "Статистика CRM: новые клиенты, сообщения, сканы QR, посты, промокод.", {}, strict=False),
     *STUDIO_TOOLS,
 ]
+assert sum(t["strict"] for t in TOOLS) <= STRICT_LIMIT, "у Claude не больше 20 строгих инструментов в запросе"
 
-# История переписки с каждым админом (только текст: вопросы и итоговые ответы), живёт до перезапуска бота
-_history: dict[int, list[dict[str, str]]] = {}
 # Ссылки на фоновые задачи, чтобы сборщик мусора не остановил их раньше времени
 _tasks: set[asyncio.Task] = set()
 
@@ -129,7 +129,7 @@ async def _new_post(session: AsyncSession, **fields) -> ChannelPost:
 
 async def _run_tool(name: str, args: dict[str, Any], session: AsyncSession, bot: Bot) -> str:
     if name == "find_products":
-        words = [w for w in args["query"].lower().split() if len(w) > 2]
+        words = [w for w in str(args.get("query", "")).lower().split() if len(w) > 2]
         query = select(Product).where(Product.is_active).order_by(Product.id)
         if words:
             query = query.where(or_(*(Product.name.ilike(f"%{w[:6]}%") | Product.category.ilike(f"%{w[:6]}%")
@@ -171,7 +171,7 @@ async def _run_tool(name: str, args: dict[str, Any], session: AsyncSession, bot:
         return "Запущено: черновики на сегодня придут владельцу в течение пары минут."
 
     if name == "list_posts":
-        limit = max(1, min(args["limit"], 20))
+        limit = max(1, min(int(args.get("limit") or 10), 20))
         posts = await session.scalars(select(ChannelPost).order_by(ChannelPost.id.desc()).limit(limit))
         lines = []
         for p in posts:
@@ -221,11 +221,24 @@ async def _run_tool(name: str, args: dict[str, Any], session: AsyncSession, bot:
     return f"Неизвестный инструмент {name}."
 
 
-async def reply(session: AsyncSession, bot: Bot, admin_id: int, text: str) -> str:
-    """Ответ помощника владельцу. Действия (черновики и т. п.) выполняются по ходу."""
-    history = _history.setdefault(admin_id, [])
+async def history(session: AsyncSession, limit: int = 2 * HISTORY_TURNS) -> list[StudioMessage]:
+    """Последние реплики переписки владельца с помощником — от старых к новым."""
+    rows = await session.scalars(select(StudioMessage).order_by(StudioMessage.id.desc()).limit(limit))
+    return list(reversed(list(rows)))
+
+
+async def reply(session: AsyncSession, bot: Bot, text: str, source: str = "telegram") -> str:
+    """Ответ помощника владельцу. Действия (черновики и т. п.) выполняются по ходу.
+
+    Переписка общая для Telegram-бота и чата в админке (source — откуда написал владелец) и хранится в базе,
+    поэтому её можно начать в боте и продолжить в админке, и она не пропадает при перезапуске.
+    """
+    past = [{"role": m.role, "content": m.text} for m in await history(session)]
+    # API ждёт, что переписка начинается с реплики владельца
+    while past and past[0]["role"] != "user":
+        past.pop(0)
     # Прошлые реплики — только текстом; текущий ход с инструментами дописывается целиком, как вернул API
-    messages: list[dict[str, Any]] = [*history, {"role": "user", "content": text}]
+    messages: list[dict[str, Any]] = [*past, {"role": "user", "content": text}]
     now = format_local(utcnow(), "%d.%m.%Y %H:%M")
     settings = get_settings()
     system = SYSTEM_PROMPT.format(
@@ -248,9 +261,11 @@ async def reply(session: AsyncSession, bot: Bot, admin_id: int, text: str) -> st
             )
         except anthropic.APIError:
             logger.exception("Claude API error in owner assistant")
-            return FALLBACK
+            answer = FALLBACK
+            break
         if response.stop_reason == "refusal":
-            return FALLBACK
+            answer = FALLBACK
+            break
         answer = "".join(b.text for b in response.content if b.type == "text").strip()
         if response.stop_reason != "tool_use":
             break
@@ -268,6 +283,7 @@ async def reply(session: AsyncSession, bot: Bot, admin_id: int, text: str) -> st
         messages.append({"role": "user", "content": results})
 
     answer = answer or "Готово."
-    history += [{"role": "user", "content": text}, {"role": "assistant", "content": answer}]
-    del history[: max(0, len(history) - 2 * HISTORY_TURNS)]
+    session.add_all([StudioMessage(role="user", text=text, source=source),
+                     StudioMessage(role="assistant", text=answer, source=source)])
+    await session.commit()
     return answer

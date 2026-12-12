@@ -23,9 +23,9 @@ DOC = {"type": "string", "enum": ["bible", "style"], "description": "bible — �
 STUDIO_TOOLS = [
     tool("studio_board", "Серии AI-сериала: номер, статус (сценарий ждёт одобрения, снимается, черновик, опубликована), "
          "название, оценка продюсера, цена съёмки.",
-         {"limit": {"type": "integer", "description": "Сколько показать, 1–20"}}),
+         {"limit": {"type": "integer", "description": "Сколько показать, 1–20"}}, strict=False),
     tool("show_script", "Сценарий серии по сценам: план, длительность, место, кто говорит и реплика, цена, замечания.",
-         {"post_id": EPISODE_ID}),
+         {"post_id": EPISODE_ID}, strict=False),
     tool("revise_script", "Агенты переписывают сценарий серии по просьбе владельца (бесплатно, 1–2 минуты); новый "
          "вариант придёт владельцу на одобрение.",
          {"post_id": EPISODE_ID, "request": {"type": "string", "description": "Что изменить, словами владельца"}}),
@@ -39,7 +39,7 @@ STUDIO_TOOLS = [
     tool("approve_shooting", "Запускает платную съёмку одобренного сценария (или досъёмку после сбоя). Только по прямой "
          "просьбе владельца снимать конкретную серию; назови цену.",
          {"post_id": EPISODE_ID}),
-    tool("list_actors", "Актёры сериала: slug, имя, роль, характер, есть ли портрет.", {}),
+    tool("list_actors", "Актёры сериала: slug, имя, роль, характер, есть ли портрет.", {}, strict=False),
     tool("update_actor", "Добавляет актёра или меняет существующего (по slug). Пустая строка — поле не менять. "
          "appearance и voice — по-английски (их читает видеомодель), personality — по-русски. "
          "Портрет нового актёра нарисуется перед первой съёмкой с ним.",
@@ -50,7 +50,7 @@ STUDIO_TOOLS = [
     tool("redraw_portrait", f"Заново рисует портрет актёра (~${PORTRAIT_PRICE:.2f}). Только по прямой просьбе владельца. "
          "Лицо изменится во всех следующих сериях.",
          {"slug": SLUG, "hint": {"type": "string", "description": "Пожелание по-английски или пустая строка"}}),
-    tool("list_music", "Музыкальная библиотека студии: номер трека, название, настроение, длина.", {}),
+    tool("list_music", "Музыкальная библиотека студии: номер трека, название, настроение, длина.", {}, strict=False),
     tool("set_music", "Ставит трек из библиотеки в серию (0 — без музыки). Серия снова ждёт «Снимать»: переснимать "
          "сцены не придётся — музыка подмешивается при склейке.",
          {"post_id": EPISODE_ID, "track_id": {"type": "integer"}}),
@@ -60,7 +60,7 @@ STUDIO_TOOLS = [
           "prompt": {"type": "string", "description": "Какая музыка, по-английски: жанр, темп, инструменты"}}),
     tool("get_bible", "Документ сериала: bible — библия для сценариста (суть, тон, сюжетные линии, что уже было); "
          "style — стиль для арт-директора (оптика, свет, палитра, Do и Don't).",
-         {"doc": DOC}),
+         {"doc": DOC}, strict=False),
     tool("edit_bible", "Меняет документ сериала (bible или style): append — дописать строки в конец, replace — "
          "заменить весь текст (перед этим прочитай get_bible).",
          {"doc": DOC, "mode": {"type": "string", "enum": ["append", "replace"]}, "text": {"type": "string"}}),
@@ -68,8 +68,11 @@ STUDIO_TOOLS = [
 STUDIO_TOOL_NAMES = {t["name"] for t in STUDIO_TOOLS}
 
 
-async def _episode(session: AsyncSession, post_id: int) -> ChannelPost | None:
-    post = await session.get(ChannelPost, post_id)
+async def _episode(session: AsyncSession, post_id: Any) -> ChannelPost | None:
+    try:
+        post = await session.get(ChannelPost, int(post_id))
+    except (TypeError, ValueError):
+        return None
     return post if post and post.kind == "episode" else None
 
 
@@ -77,7 +80,7 @@ async def run_studio_tool(name: str, args: dict[str, Any], session: AsyncSession
     if name == "studio_board":
         posts = await session.scalars(
             select(ChannelPost).where(ChannelPost.kind == "episode").order_by(ChannelPost.id.desc())
-            .limit(max(1, min(args["limit"], 20)))
+            .limit(max(1, min(int(args.get("limit") or 10), 20)))
         )
         lines = []
         for p in posts:
@@ -90,9 +93,9 @@ async def run_studio_tool(name: str, args: dict[str, Any], session: AsyncSession
         return "\n".join(lines) or "Серий пока нет."
 
     if name in ("show_script", "revise_script", "edit_script", "approve_shooting"):
-        post = await _episode(session, args["post_id"])
+        post = await _episode(session, args.get("post_id"))
         if post is None:
-            return f"Серии #{args['post_id']} нет."
+            return f"Серии #{args.get('post_id')} нет."
         if name == "show_script":
             return await studio.script_text(session, post)
         if name == "edit_script":
@@ -150,7 +153,7 @@ async def run_studio_tool(name: str, args: dict[str, Any], session: AsyncSession
         return f"Готово: трек #{track.id} «{track.title}» ({track.duration:.0f} с) в библиотеке."
 
     if name in ("get_bible", "edit_bible"):
-        get, save, title = ((studio.get_style, studio.set_style, "Стиль сериала") if args["doc"] == "style"
+        get, save, title = ((studio.get_style, studio.set_style, "Стиль сериала") if args.get("doc") == "style"
                             else (studio.get_bible, studio.set_bible, "Библия сериала"))
         if name == "get_bible":
             return await get(session)

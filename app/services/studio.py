@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.series import LINE_LIMIT, SERIES_TITLE, episode_caption, parse_script
@@ -113,6 +113,13 @@ async def active_cast(session: AsyncSession) -> list[StudioActor]:
 
 async def actor_by_slug(session: AsyncSession, slug: str) -> StudioActor | None:
     return await session.scalar(select(StudioActor).where(StudioActor.slug == slug.strip().lower()))
+
+
+async def find_actor(session: AsyncSession, key: str) -> StudioActor | None:
+    """Актёр по slug или имени («liza», «Лиза»)."""
+    return await actor_by_slug(session, key) or await session.scalar(
+        select(StudioActor).where(func.lower(StudioActor.name) == key.strip().lower())
+    )
 
 
 def script_slugs(script: dict[str, Any]) -> list[str]:

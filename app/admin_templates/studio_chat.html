@@ -1,0 +1,58 @@
+{% extends "studio_base.html" %}
+{% block studio %}
+<div class="card">
+  <div class="card-body" id="chat" style="height: 60vh; overflow-y: auto">
+    {% for m in messages %}
+      <div class="d-flex mb-3 {% if m.role == 'user' %}justify-content-end{% endif %}">
+        <div class="p-2 px-3 rounded-3 {% if m.role == 'user' %}bg-primary text-white{% else %}bg-light{% endif %}"
+             style="max-width: 75%; white-space: pre-wrap">{{ m.text }}
+          <div class="small mt-1 {% if m.role == 'user' %}text-white-50{% else %}text-secondary{% endif %}">
+            {{ "📱 из Telegram" if m.source == "telegram" else "💻 из админки" }} · {{ time(m.created_at) }}
+          </div>
+        </div>
+      </div>
+    {% else %}
+      <div class="text-secondary">
+        Это тот же помощник, что в Telegram-боте, — со всеми инструментами студии. Попробуйте:
+        <ul class="mt-2">
+          <li>«Какие сценарии готовы?»</li>
+          <li>«Перепиши серию 22 с учётом советов продюсера»</li>
+          <li>«Поставь в серию 22 трек повеселее»</li>
+          <li>«Заведи Ане начальницу — строгую, но справедливую»</li>
+          <li>«Покажи стиль сериала» / «Что у нас в библии?»</li>
+        </ul>
+        Переписка общая с ботом: начните здесь — продолжите в Telegram.
+      </div>
+    {% endfor %}
+  </div>
+  <div class="card-footer">
+    <form method="POST" id="send-form" class="d-flex gap-2 align-items-end">
+      <input type="hidden" name="action" value="send">
+      <textarea class="form-control" name="text" id="chat-text" rows="2" required
+                placeholder="Напишите студии… (Ctrl+Enter — отправить)"></textarea>
+      <button class="btn btn-primary" id="send-btn" type="submit">Отправить</button>
+    </form>
+    <div class="d-flex justify-content-between mt-2">
+      <small class="text-secondary" id="thinking" hidden>⏳ Студия думает и работает — до минуты…</small>
+      <form method="POST" class="ms-auto" onsubmit="return confirm('Очистить всю историю переписки с помощником (и в боте тоже)?')">
+        <input type="hidden" name="action" value="clear">
+        <button class="btn btn-sm btn-link text-secondary">Очистить историю</button>
+      </form>
+    </div>
+  </div>
+</div>
+<script>
+  const chat = document.getElementById("chat");
+  chat.scrollTop = chat.scrollHeight;
+  const form = document.getElementById("send-form");
+  const text = document.getElementById("chat-text");
+  form.addEventListener("submit", () => {
+    document.getElementById("send-btn").disabled = true;
+    document.getElementById("thinking").hidden = false;
+  });
+  text.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); }
+  });
+  text.focus();
+</script>
+{% endblock %}
