@@ -7,6 +7,7 @@ from app.bot.handlers import broadcast, channel, chat, owner, posts, size, start
 from app.bot.keyboards import catalog_menu_button
 from app.bot.middlewares.db import DbSessionMiddleware
 from app.config import get_settings
+from app.services.channel_posts import recover_interrupted
 from app.services.scheduler import run_scheduler
 
 
@@ -23,6 +24,9 @@ async def main() -> None:
     # Кнопка «Каталог» слева от поля ввода во всех чатах с ботом открывает Mini App
     if menu_button := catalog_menu_button():
         await bot.set_chat_menu_button(menu_button=menu_button)
+
+    # Серии, которые писались или снимались до перезапуска, — снова на решение админу
+    await recover_interrupted(bot)
 
     # Отложенные рассылки (и созданные в боте, и через API) отправляет процесс бота
     scheduler = asyncio.create_task(run_scheduler(bot))

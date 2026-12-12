@@ -1,0 +1,378 @@
+"""Команда агентов AI-студии: сценарий серии пишут четыре роли Claude, прежде чем тратить деньги на съёмку.
+
+1. Шоураннер — сюжет и реплики: продолжает библию сериала и прошлые серии, решает, кто носит нашу вещь.
+2. Кастинг — если шоураннеру нужен новый герой: внешность, характер и голос; актёр сохраняется в базе навсегда.
+3. Режиссёр-оператор — как снимать каждую сцену: план, камера, свет, место, длительность 4/6/8 с.
+4. Продюсер — строгая оценка до съёмки; замечания возвращаются шоураннеру или режиссёру (до MAX_ROUNDS кругов).
+Длину и цену проверяет код (app/services/studio.py), а не AI: в бюджет серия укладывается всегда.
+"""
+
+import copy
+import json
+import logging
+from typing import Any
+
+import anthropic
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.ai.manager import client
+from app.ai.series import LINE_LIMIT, SERIES_TITLE, episode_number, parse_script, previous_episodes
+from app.config import get_settings
+from app.models import ChannelPost, StudioActor
+from app.services import studio
+from app.services.studio import DURATIONS, FRAME_PRICE, MAX_SCENES, MIN_SCENES, SHOTS, VIDEO_PRICE_SEC
+
+logger = logging.getLogger(__name__)
+
+# Сколько раз продюсер может вернуть сценарий (каждый круг — 2–3 вызова Claude, около минуты)
+MAX_ROUNDS = 2
+# Продюсер одобряет сценарий с этой оценки
+APPROVE_SCORE = 7
+
+FILTER_RULES = """- Фильтры видеомодели отклоняют физический контакт и «аварии»: никаких столкновений, падений, толчков,
+  пролитых напитков на людей, объятий и поцелуев. Драма — в репликах, взглядах и ситуациях, а не в действиях.
+- Без насилия, алкоголя, курения, интимных сцен, чужих брендов и реальных людей."""
+
+SHOWRUNNER_PROMPT = f"""Ты — шоураннер и сценарист короткого сериала «{SERIES_TITLE}» для Reels магазина одежды{{shop}}.
+Серия — {MIN_SCENES}–{MAX_SCENES} сцен, всего до {{seconds}} секунд. Сериал смотрят ради героев и сюжета,
+а наша вещь живёт в кадре.
+
+Как пишешь:
+- Первая сцена цепляет за 2 секунды (неожиданная реплика или ситуация), последняя — крючок или обрыв, чтобы ждали
+  следующую серию. Середина — развитие.
+- Сюжет продолжает библию сериала и прошлые серии: развивай линии, не повторяй ситуации.
+- В каждой сцене ровно одна реплика по-русски, до {LINE_LIMIT} символов. Чем короче, тем живее:
+  реплика до 35 символов звучит 4 секунды — так серия дешевле и динамичнее.
+- Говорят и появляются только актёры из списка (по slug). Если сюжету нужен новый второстепенный герой
+  (бариста, начальница, бывший) — опиши его в new_characters (slug латиницей, например boss_irina) и используй
+  этот slug в сценах. Не больше одного нового героя за серию; без нужды не заводи.
+- wearer — slug героя, который в этой серии носит нашу вещь; он в большинстве сцен. Вещь можно заметить или
+  похвалить в диалоге, но без рекламных фраз, цен, названий магазина и маркетплейса.
+- В сцене не больше двух героев, говорящий всегда в кадре.
+{FILTER_RULES}
+- place, action, sound и outfit пиши по-английски: коротко и конкретно, что видно и слышно в кадре.
+- sound — только звуки сцены (шаги, город, лифт), без музыки.
+- outfit — как wearer носит нашу вещь и с чем (простые базовые вещи: белая футболка, белые кеды и т. п.).
+  Нашу вещь называй только «the garment from the product photos»: НЕ пиши её цвет, ткань и фасон — их возьмут
+  с фото, и любое твоё слово о цвете исказит товар. Остальные вещи образа — нейтральные (белое, серое, джинсы).
+- title — название серии в 1–4 слова, без номера и не название сериала. logline — суть серии одним предложением по-русски.
+- caption — подпись к Reels по-русски: 1–3 коротких предложения с интригой, 1–2 эмодзи, 3–5 хэштегов в конце.
+- summary — что случилось в серии, 1–2 предложения по-русски.
+- bible_patch — что изменилось в сюжетных линиях и отношениях героев, 1–2 строки по-русски: после публикации
+  это попадёт в библию сериала."""
+
+BEAT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "place": {"type": "string"},
+        "action": {"type": "string"},
+        "characters": {"type": "array", "items": {"type": "string"}},
+        "speaker": {"type": "string"},
+        "line": {"type": "string"},
+        "sound": {"type": "string"},
+    },
+    "required": ["place", "action", "characters", "speaker", "line", "sound"],
+    "additionalProperties": False,
+}
+NEW_CHARACTER_SCHEMA = {
+    "type": "object",
+    "properties": {"slug": {"type": "string"}, "name": {"type": "string"}, "brief": {"type": "string"}},
+    "required": ["slug", "name", "brief"],
+    "additionalProperties": False,
+}
+STORY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "logline": {"type": "string"},
+        "summary": {"type": "string"},
+        "outfit": {"type": "string"},
+        "wearer": {"type": "string"},
+        "scenes": {"type": "array", "items": BEAT_SCHEMA},
+        "new_characters": {"type": "array", "items": NEW_CHARACTER_SCHEMA},
+        "bible_patch": {"type": "string"},
+        "caption": {"type": "string"},
+    },
+    "required": ["title", "logline", "summary", "outfit", "wearer", "scenes", "new_characters", "bible_patch",
+                 "caption"],
+    "additionalProperties": False,
+}
+STORY_FIELDS = tuple(STORY_SCHEMA["properties"])
+
+CASTING_PROMPT = """Ты — директор по кастингу реалистичного сериала. Для каждого нового героя придумай актёра:
+- appearance — внешность по-английски для модели, которая рисует кадры: возраст, волосы, глаза, телосложение,
+  особые приметы. Конкретно и узнаваемо, но непохоже на уже существующих актёров (они ниже).
+- personality — характер и роль в сюжете по-русски, 1–2 предложения.
+- voice — голос по-английски: пол, тембр, темп, манера (например: «middle-aged woman, low husky voice, slow
+  confident speech»).
+slug и name оставь как в запросе."""
+CASTING_SCHEMA = {
+    "type": "object",
+    "properties": {"actors": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"slug": {"type": "string"}, "name": {"type": "string"}, "appearance": {"type": "string"},
+                       "personality": {"type": "string"}, "voice": {"type": "string"}},
+        "required": ["slug", "name", "appearance", "personality", "voice"],
+        "additionalProperties": False,
+    }}},
+    "required": ["actors"],
+    "additionalProperties": False,
+}
+
+DIRECTOR_PROMPT = f"""Ты — режиссёр и оператор реалистичного вертикального сериала (9:16) для Reels.
+Сюжет и реплики не меняй — реши, как снять каждую сцену сценария (в том же порядке, столько же сцен):
+- shot — план: {", ".join(SHOTS)}. Чередуй планы; первая сцена — самый цепляющий кадр.
+  Наша вещь должна читаться: хотя бы в одной сцене с героем, который её носит, план wide или medium
+  (на close_up и insert вещи не видно).
+- camera — одно простое движение камеры по-английски (slow push-in, handheld follow, static, slow pan…).
+- lighting — свет по-английски (soft morning window light, warm evening street lights…), единый по настроению.
+- location — подробное место по-английски: что в кадре, время суток, детали интерьера или улицы.
+- duration — {", ".join(map(str, DURATIONS))} секунд: реплике до 35 символов хватит 4 с, до 55 — 6 с,
+  длиннее — 8 с; паузы и действие добавляют время.
+Бюджет: секунда видео ${VIDEO_PRICE_SEC:.2f}, кадр сцены ${FRAME_PRICE:.2f}; вся серия — не дороже ${{budget}}
+и не длиннее {{seconds}} с. Лучше короткие динамичные сцены, чем длинные.
+{FILTER_RULES}"""
+DIRECTION_SCHEMA = {
+    "type": "object",
+    "properties": {"scenes": {"type": "array", "items": {
+        "type": "object",
+        "properties": {
+            "shot": {"type": "string", "enum": list(SHOTS)},
+            "camera": {"type": "string"},
+            "lighting": {"type": "string"},
+            "location": {"type": "string"},
+            "duration": {"type": "string", "enum": [str(d) for d in DURATIONS]},
+        },
+        "required": ["shot", "camera", "lighting", "location", "duration"],
+        "additionalProperties": False,
+    }}},
+    "required": ["scenes"],
+    "additionalProperties": False,
+}
+DIRECTION_FIELDS = ("shot", "camera", "lighting", "location", "duration")
+
+PRODUCER_PROMPT = f"""Ты — продюсер сериала «{SERIES_TITLE}». Оцени сценарий серии ДО платной съёмки, строго, как для
+Reels, где решают первые 2 секунды. Критерии:
+- крючок в первой сцене и обрыв в последней;
+- сюжет продолжает прошлые серии и библию, не повторяет их;
+- реплики живые и короткие, характеры героев узнаваемы;
+- наша вещь естественно в кадре, без рекламы; хотя бы в одной сцене она видна целиком (план wide или medium);
+- реплика успевает прозвучать за длительность сцены; планы и камера разнообразны;
+- правила видеомодели соблюдены:
+{FILTER_RULES}
+score — от 1 до 10. verdict approve — если {APPROVE_SCORE}+ и нет блокирующих проблем, иначе revise.
+issues — что исправить: target story (сюжет, реплики, герои — шоураннеру) или direction (планы, камера, свет,
+длительность — режиссёру); blocking — с этим нельзя снимать. Замечания автоматической проверки (если есть)
+всегда блокирующие. strengths — что удалось, одной фразой. Пиши по-русски."""
+VERDICT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "score": {"type": "integer"},
+        "verdict": {"type": "string", "enum": ["approve", "revise"]},
+        "strengths": {"type": "string"},
+        "issues": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"target": {"type": "string", "enum": ["story", "direction"]}, "text": {"type": "string"},
+                           "blocking": {"type": "boolean"}},
+            "required": ["target", "text", "blocking"],
+            "additionalProperties": False,
+        }},
+    },
+    "required": ["score", "verdict", "strengths", "issues"],
+    "additionalProperties": False,
+}
+
+
+def _dump(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=1)
+
+
+async def _ask(role: str, system: str, prompt: str, schema: dict[str, Any], effort: str = "medium",
+               max_tokens: int = 8192) -> dict[str, Any] | None:
+    """Один вызов агента: JSON по схеме или None, если AI не ответил."""
+    try:
+        response = await client.beta.messages.create(
+            model=get_settings().ai_model,
+            max_tokens=max_tokens,
+            output_config={"effort": effort, "format": {"type": "json_schema", "schema": schema}},
+            # При отказе модели запрос автоматически повторяется на резервной модели
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            system=system,
+            messages=[{"role": "user", "content": prompt}],
+        )
+    except anthropic.APIError:
+        logger.exception("Claude API error in studio agent %s", role)
+        return None
+    text = "".join(b.text for b in response.content if b.type == "text").strip()
+    if response.stop_reason == "refusal" or not text:
+        logger.warning("Studio agent %s returned nothing (%s)", role, response.stop_reason)
+        return None
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        logger.warning("Studio agent %s returned invalid JSON", role)
+        return None
+
+
+async def _context(session: AsyncSession, post: ChannelPost, cast: list[StudioActor], number: int) -> str:
+    """Всё, что шоураннер и продюсер должны знать о сериале перед серией."""
+    history = "\n".join(f"Серия {s.get('number', '?')} «{s.get('title', '')}»: {s.get('summary', '')}"
+                        for s in await previous_episodes(session, post))
+    product = post.product
+    parts = [
+        f"Пишем серию {number}.",
+        f"Библия сериала:\n{studio.bible_for_prompt(await studio.get_bible(session))}",
+        f"Актёры (slug — имя: характер):\n{studio.cast_text(cast)}",
+        f"Последние серии:\n{history or '— это первая серия: познакомь зрителя с героями.'}",
+        f"Наша вещь в этой серии: «{product.name}» ({product.category}). {product.description}",
+    ]
+    if post.topic.strip():
+        parts.append(f"Пожелание владельца к серии: {post.topic.strip()}")
+    return "\n\n".join(parts)
+
+
+async def _showrunner(context: str, previous: dict[str, Any] | None, request: str) -> dict[str, Any] | None:
+    settings = get_settings()
+    prompt = context
+    if previous:
+        story = {k: previous.get(k) for k in STORY_FIELDS if k != "scenes"}
+        story["scenes"] = [{k: s.get(k) for k in BEAT_SCHEMA["properties"]} for s in previous.get("scenes") or []]
+        prompt += f"\n\nПрошлый вариант сценария:\n{_dump(story)}\n\nЧто исправить:\n{request}\n" \
+                  "Перепиши сценарий с учётом этого; удачное сохрани."
+    shop = f" {settings.shop_name}" if settings.shop_name else ""
+    return await _ask("showrunner", SHOWRUNNER_PROMPT.format(shop=shop, seconds=settings.studio_max_seconds),
+                      prompt, STORY_SCHEMA)
+
+
+async def _casting(session: AsyncSession, story: dict[str, Any], cast: list[StudioActor]) -> None:
+    """Заводит актёров для новых героев сценария (портрет нарисуется перед съёмкой) и приводит их slug в сценах
+    к сохранённому в базе. Уже известных актёров не трогает."""
+    active = {a.slug for a in cast}
+    taken = set(await session.scalars(select(StudioActor.slug)))
+    renames, wanted = {}, []
+    for character in story.get("new_characters") or []:
+        raw = character["slug"].strip().lower()
+        # slug кириллицей не очистится до пустого — такой герой станет guest
+        slug = studio.clean_slug(raw) or "guest"
+        if slug in active:
+            renames[raw] = slug
+            continue
+        # slug занят убранным актёром — новому герою свой
+        base, n = slug[:29], 2
+        while slug in taken:
+            slug, n = f"{base}_{n}", n + 1
+        taken.add(slug)
+        renames[raw] = slug
+        wanted.append({**character, "slug": slug})
+    for scene in story.get("scenes") or []:
+        scene["characters"] = [renames.get(c.strip().lower(), c) for c in scene.get("characters") or []]
+        scene["speaker"] = renames.get(scene.get("speaker", "").strip().lower(), scene.get("speaker", ""))
+    story["wearer"] = renames.get(story.get("wearer", "").strip().lower(), story.get("wearer", ""))
+    if not wanted:
+        return
+    existing = [{"slug": a.slug, "appearance": a.appearance} for a in cast]
+    result = await _ask("casting", CASTING_PROMPT,
+                        f"Новые герои:\n{_dump(wanted)}\n\nУже есть актёры:\n{_dump(existing)}",
+                        CASTING_SCHEMA, effort="low", max_tokens=4096)
+    by_slug = {w["slug"]: w for w in wanted}
+    for actor in (result or {}).get("actors") or []:
+        if (character := by_slug.pop(actor["slug"].strip().lower(), None)) is None:
+            continue
+        member = StudioActor(slug=character["slug"], name=character["name"].strip()[:64], role="secondary",
+                             created_by="ai", appearance=actor["appearance"], personality=actor["personality"],
+                             voice=actor["voice"])
+        session.add(member)
+        cast.append(member)
+    await session.commit()
+
+
+async def _director(story: dict[str, Any], cast: list[StudioActor], notes: str) -> dict[str, Any] | None:
+    settings = get_settings()
+    looks = {a.slug: {"name": a.name, "appearance": a.appearance} for a in cast}
+    prompt = f"Сценарий:\n{_dump(story)}\n\nАктёры:\n{_dump(looks)}"
+    if notes:
+        prompt += f"\n\nПродюсер просит исправить в съёмке:\n{notes}"
+    system = DIRECTOR_PROMPT.format(budget=f"{settings.studio_budget_usd:.2f}", seconds=settings.studio_max_seconds)
+    return await _ask("director", system, prompt, DIRECTION_SCHEMA, max_tokens=4096)
+
+
+def _merge(story: dict[str, Any], direction: dict[str, Any] | None) -> dict[str, Any]:
+    """Сценарий шоураннера + решения режиссёра по каждой сцене. Если режиссёр не ответил — снимаем средним планом."""
+    script = copy.deepcopy(story)
+    shots = (direction or {}).get("scenes") or []
+    for i, scene in enumerate(script["scenes"]):
+        shot = shots[i] if i < len(shots) else {"shot": "medium", "duration": "8"}
+        for field in DIRECTION_FIELDS:
+            scene[field] = shot.get(field, "")
+    return script
+
+
+async def _producer(context: str, script: dict[str, Any], issues: list[str]) -> dict[str, Any] | None:
+    prompt = f"{context}\n\nСценарий серии:\n{_dump(script)}"
+    if issues:
+        prompt += "\n\nАвтоматическая проверка нашла:\n" + "\n".join(f"- {i}" for i in issues)
+    return await _ask("producer", PRODUCER_PROMPT, prompt, VERDICT_SCHEMA, effort="low", max_tokens=4096)
+
+
+def _notes(verdict: dict[str, Any], target: str) -> str:
+    return "\n".join(f"- {i['text']}" for i in verdict["issues"] if i["target"] == target)
+
+
+async def _one_round(session: AsyncSession, context: str, story: dict[str, Any], cast: list[StudioActor],
+                     direction_notes: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Один круг студии: кастинг → режиссёр → проверка кодом (длина, цена) → продюсер. Возвращает сценарий и вердикт."""
+    await _casting(session, story, cast)
+    script = _merge(story, await _director(story, cast, direction_notes))
+    issues = studio.normalize(script, {a.slug for a in cast})
+    missing = len(await studio.missing_portraits(session, script))
+    studio.clamp_durations(script, missing)
+    issues += studio.budget_issues(script, missing)
+    verdict = await _producer(context, script, issues) or {
+        "score": 0, "verdict": "approve", "strengths": "", "issues": []
+    }
+    # Проблемы, которые код не смог починить, — тоже в замечания (их видит владелец)
+    mentioned = {i["text"] for i in verdict["issues"]}
+    verdict["issues"] += [{"target": "story", "text": i, "blocking": True} for i in issues if i not in mentioned]
+    if len(script["scenes"]) < MIN_SCENES:
+        verdict["verdict"] = "revise"
+    return script, verdict
+
+
+async def make_script(session: AsyncSession, post: ChannelPost, request: str = "") -> dict[str, Any] | None:
+    """Сценарий серии от команды агентов или None, если шоураннер не ответил.
+
+    request — правка владельца к текущему сценарию серии («сделай финал смешнее»); пусто — новый сюжет.
+    """
+    if post.product is None:
+        return None
+    cast = await studio.active_cast(session)
+    number = await episode_number(session, post)
+    context = await _context(session, post, cast, number)
+    current = parse_script(post) if request else None
+    direction_notes = ""
+    if current and (critic := current.get("critic")):
+        # Владелец может сослаться на советы продюсера («перепиши с учётом советов») — агенты их видят
+        critic.setdefault("issues", [])
+        if story_notes := _notes(critic, "story"):
+            request += f"\n\nЗамечания продюсера к этому варианту:\n{story_notes}"
+        direction_notes = _notes(critic, "direction")
+    story = await _showrunner(context, current, request)
+    if story is None:
+        return None
+
+    best: dict[str, Any] | None = None
+    for round_no in range(1, MAX_ROUNDS + 1):
+        script, verdict = await _one_round(session, context, story, cast, direction_notes)
+        script["critic"], script["number"] = {**verdict, "rounds": round_no}, number
+        if best is None or verdict["score"] >= best["critic"]["score"]:
+            best = script
+        approved = verdict["verdict"] == "approve" and not any(i["blocking"] for i in verdict["issues"])
+        if approved or round_no == MAX_ROUNDS:
+            break
+        logger.info("Episode %s: producer returned script (score %s)", post.id, verdict["score"])
+        direction_notes = _notes(verdict, "direction")
+        if story_notes := _notes(verdict, "story"):
+            story = await _showrunner(context, script, "Продюсер вернул на доработку:\n" + story_notes) or story
+    return best if len(best["scenes"]) >= MIN_SCENES else None

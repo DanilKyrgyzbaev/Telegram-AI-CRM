@@ -62,6 +62,11 @@ class Settings(BaseSettings):
     whatsapp_number: str = ""
     # fal.ai — генерация видео для AI-сериала (кадры и ролики со звуком). Пусто — сериал выключен
     fal_key: str = ""
+    # AI-студия: потолок цены серии в долларах и длины в секундах — режиссёр укладывается в них
+    studio_budget_usd: float = 5.0
+    studio_max_seconds: int = 30
+    # Модель кадров и портретов на fal.ai (для правки по образцам к ней добавляется /edit)
+    studio_image_model: str = "fal-ai/nano-banana-pro"
     database_url: str = "postgresql+asyncpg://crm:crm@localhost:5432/crm"
     ai_model: str = "claude-opus-5-5"
     admin_api_key: str = ""

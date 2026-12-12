@@ -2,7 +2,6 @@
 
 import asyncio
 import html
-import json
 import logging
 import re
 
@@ -15,14 +14,16 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.posts import RUBRICS, write_post
-from app.ai.series import episode_caption, parse_script, write_episode
+from app.ai.series import parse_script
+from app.ai.studio import make_script
 from app.config import get_settings
 from app.db import SessionLocal
 from app.instagram import api as instagram
 from app.models import ChannelPost
 from app.services.broadcasts import format_local, utcnow
 from app.services.reel_video import ReelError, parse_reel, reel_video
-from app.services.series_video import EpisodeError, episode_path, pending_script, render_episode, start_parts
+from app.services import fal, studio
+from app.services.series_video import EpisodeError, delete_episode_files, delete_parts, episode_path, render_episode
 from app.services.story_image import story_image
 from app.services.wb_images import CAPTION_LIMIT, product_photo
 
@@ -30,6 +31,8 @@ logger = logging.getLogger(__name__)
 
 STATUS_LABELS = {
     "generating": "AI пишет…",
+    "script_ready": "сценарий ждёт одобрения",
+    "shooting": "снимается",
     "draft": "черновик",
     "scheduled": "ждёт публикации",
     "publishing": "публикуется",
@@ -74,10 +77,10 @@ def admin_keyboard(post: ChannelPost) -> InlineKeyboardMarkup:
             text=f"🕙 Запланировать на {format_local(post.planned_at, '%d.%m в %H:%M')}",
             callback_data=f"post:schedule:{post.id}",
         )])
-    # Серию снимают заново вместе с видео — это платно; рекламный ролик снят по разовому сценарию — только удалить
+    # Серии можно написать другой сюжет (новый сценарий придёт на одобрение); рекламный ролик — только удалить
     second = [InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}")]
     if post.kind != "ad":
-        rewrite = "🔄 Переснять (~$4)" if post.kind == "episode" else "🔄 Переписать"
+        rewrite = "🔄 Другой сюжет" if post.kind == "episode" else "🔄 Переписать"
         second.insert(0, InlineKeyboardButton(text=rewrite, callback_data=f"post:rewrite:{post.id}"))
     rows += [
         [InlineKeyboardButton(text="📢 Опубликовать сейчас", callback_data=f"post:publish:{post.id}")],
@@ -179,63 +182,135 @@ async def send_draft_to_admins(bot: Bot, post: ChannelPost) -> None:
             logger.exception("Не удалось отправить черновик поста %s админу %s", post.id, chat_id)
 
 
-async def _episode_failed(bot: Bot, post: ChannelPost, reason: str, has_video: bool) -> None:
+async def _episode_failed(bot: Bot, post: ChannelPost, reason: str) -> None:
     rows = [[InlineKeyboardButton(text="🔁 Доснять (только недостающие сцены)", callback_data=f"post:retry:{post.id}")]]
     rows.append([
-        InlineKeyboardButton(text="🔄 Переснять (~$4)", callback_data=f"post:rewrite:{post.id}"),
+        InlineKeyboardButton(text="🔄 Другой сюжет", callback_data=f"post:rewrite:{post.id}"),
         InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}"),
     ])
-    note = "\nПрошлая версия серии осталась — её можно опубликовать из прошлого сообщения." if has_video else ""
     await _notify_admins(
         bot, f"⚠️ Серия #{post.id} не снята: {html.escape(reason)}\n"
-             f"Снятые сцены сохранены — «Доснять» доплатит только за недостающие.{note}",
+             "Снятые сцены сохранены — «Доснять» доплатит только за недостающие.",
         InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
 
-async def generate_episode(bot: Bot, post_id: int, retry: bool = False) -> None:
-    """AI пишет сценарий серии, fal.ai снимает видео, черновик приходит админам. Сам не публикуется никогда.
+async def send_script_to_admins(bot: Bot, session: AsyncSession, post: ChannelPost) -> None:
+    """Сценарий серии на одобрение: съёмка (платная) начнётся только по кнопке «Снимать»."""
+    cost = await studio.shoot_cost(session, post)
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"🎬 Снимать (~${cost:.2f})", callback_data=f"post:shoot:{post.id}")],
+        [InlineKeyboardButton(text="🔄 Другой сюжет", callback_data=f"post:rewrite:{post.id}"),
+         InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}")],
+    ])
+    text = html.escape(await studio.script_text(session, post), quote=False)
+    hint = (f"\n\nЧтобы поправить, напишите мне, например: «в серии #{post.id} сцена 2 — реплика короче» "
+            "или «перепиши с учётом советов продюсера»")
+    await _notify_admins(bot, text[:3800] + hint, keyboard)
 
-    retry — доснять недостающие сцены прошлого сценария, не придумывая новый.
-    Прошлая версия серии (видео и подпись) заменяется только готовой новой.
+
+async def write_episode_script(bot: Bot, post_id: int, request: str = "") -> None:
+    """Команда агентов пишет сценарий серии (это почти бесплатно) и присылает админам на одобрение.
+
+    request — правка владельца к текущему сценарию; пусто — новый сюжет.
     """
     async with SessionLocal() as session:
         post = await session.get(ChannelPost, post_id)
         if post is None:
             return
-        has_video = episode_path(post).exists()
-        # Статус для неудачи: если прошлая версия есть, её всё ещё можно опубликовать
-        fallback = "draft" if has_video else "failed"
-        script = pending_script(post) if retry else None
-        if script is None:
-            script = await write_episode(session, post)
-            if script is None:
-                post.status, post.error = fallback, "AI не написал сценарий"
-                await session.commit()
-                await _notify_admins(bot, f"⚠️ AI не написал сценарий серии #{post_id} — попробуйте «Переснять».")
-                return
-            start_parts(post, script)
         try:
-            await render_episode(post, script)
-        except EpisodeError as e:
-            post.status, post.error = fallback, str(e)
+            script = await make_script(session, post, request)
+        except Exception:
+            # Любой сбой — серия не должна зависнуть «в работе» без кнопок
+            logger.exception("Episode %s script crashed", post_id)
+            script = None
+        if script is None:
+            # Правка не удалась — прошлый сценарий остаётся в силе
+            post.status = "script_ready" if request and post.script else "failed"
+            post.error = "AI не написал сценарий"
             await session.commit()
-            await _episode_failed(bot, post, str(e), has_video)
+            await _notify_admins(bot, f"⚠️ AI не написал сценарий серии #{post_id} — попробуйте ещё раз.")
             return
-        post.script = json.dumps(script, ensure_ascii=False)
-        post.text = episode_caption(script)
+        if not request:
+            # Новый сюжет — старое видео и снятые сцены к нему не подходят
+            delete_episode_files(post)
+        await studio.save_script(session, post, script)
+        await send_script_to_admins(bot, session, post)
+
+
+async def shoot_episode(bot: Bot, post_id: int) -> None:
+    """Съёмка одобренного сценария (статус shooting ставит studio.claim_shooting). Сама не публикуется никогда.
+
+    Снятые сцены сохраняются: повторная съёмка доснимает только изменённые и недостающие.
+    """
+    async with SessionLocal() as session:
+        post = await session.get(ChannelPost, post_id)
+        if post is None:
+            return
+        script = parse_script(post)
+        # Прошлое видео снято по другому сценарию — опубликовать его с новой подписью нельзя
+        episode_path(post).unlink(missing_ok=True)
+        try:
+            # Новым героям сначала рисуем портреты — по ним рисуются все их кадры
+            await studio.ensure_portraits(session, script)
+            await render_episode(post, script, await studio.cast_members(session, script))
+        except Exception as e:
+            # Любой сбой (в том числе сеть до fal.ai) — серия не должна зависнуть «снимается» без кнопок;
+            # снятые сцены сохранены, «Доснять» доплатит только за недостающие
+            if isinstance(e, (EpisodeError, fal.FalError)):
+                reason = str(e)
+            else:
+                logger.exception("Episode %s shooting crashed", post_id)
+                reason = f"непредвиденная ошибка ({type(e).__name__})"
+            post.status, post.error = "failed", reason
+            await session.commit()
+            await _episode_failed(bot, post, reason)
+            return
         post.status, post.error = "draft", None
         await session.commit()
     await send_draft_to_admins(bot, post)
 
 
-async def generate(bot: Bot, post_id: int, autopublish: bool = False, retry: bool = False) -> None:
+async def recover_interrupted(bot: Bot) -> None:
+    """Серии, которые писались или снимались при перезапуске бота, иначе так и висели бы «в работе»."""
+    async with SessionLocal() as session:
+        posts = list(await session.scalars(
+            select(ChannelPost).where(ChannelPost.kind == "episode",
+                                      ChannelPost.status.in_(("generating", "shooting")))
+        ))
+        for post in posts:
+            if post.status == "generating" and post.script:
+                # Прерванная правка сценария — прошлый вариант остаётся в силе
+                post.status, post.error = "script_ready", None
+                await session.commit()
+                await send_script_to_admins(bot, session, post)
+                continue
+            post.status, post.error = "failed", "работу прервал перезапуск сервера"
+            await session.commit()
+            if post.script:
+                await _episode_failed(bot, post, post.error)
+            else:
+                await _notify_admins(
+                    bot, f"⚠️ Сценарий серии #{post.id} не дописан: работу прервал перезапуск сервера.",
+                    InlineKeyboardMarkup(inline_keyboard=[[
+                        InlineKeyboardButton(text="🔄 Написать заново", callback_data=f"post:rewrite:{post.id}"),
+                        InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}"),
+                    ]]),
+                )
+
+
+async def generate(bot: Bot, post_id: int, autopublish: bool = False, request: str = "") -> None:
     """AI пишет текст поста. Дальше — в очередь на публикацию или черновиком админам."""
     async with SessionLocal() as session:
-        kind = await session.scalar(select(ChannelPost.kind).where(ChannelPost.id == post_id))
+        kind, status = (await session.execute(
+            select(ChannelPost.kind, ChannelPost.status).where(ChannelPost.id == post_id)
+        )).one_or_none() or (None, None)
     if kind == "episode":
-        # Серия дорогая и долгая (видео) — свой путь, и только через одобрение админа
-        await generate_episode(bot, post_id, retry)
+        # Серия: сценарий → одобрение админа → съёмка (платно) → черновик → публикация
+        if status == "shooting":
+            await shoot_episode(bot, post_id)
+        else:
+            await write_episode_script(bot, post_id, request)
         return
     async with SessionLocal() as session:
         post = await session.get(ChannelPost, post_id)
@@ -267,13 +342,16 @@ async def generate(bot: Bot, post_id: int, autopublish: bool = False, retry: boo
         await send_draft_to_admins(bot, post)
 
 
-def start_generation(post_id: int, autopublish: bool = False, retry: bool = False) -> None:
-    """Запускает AI в фоне — админка и бот не ждут, пока он пишет."""
+def start_generation(post_id: int, autopublish: bool = False, request: str = "") -> None:
+    """Запускает AI в фоне — админка и бот не ждут, пока он пишет. Серию в статусе shooting — снимает.
+
+    request — правка владельца к сценарию серии.
+    """
 
     async def run() -> None:
         bot = Bot(get_settings().bot_token)
         try:
-            await generate(bot, post_id, autopublish, retry)
+            await generate(bot, post_id, autopublish, request)
         except Exception:
             logger.exception("Channel post %s generation crashed", post_id)
         finally:
@@ -282,6 +360,25 @@ def start_generation(post_id: int, autopublish: bool = False, retry: bool = Fals
     task = asyncio.create_task(run())
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
+
+
+async def restart_episode_script(session: AsyncSession, post: ChannelPost, request: str = "") -> bool:
+    """Агенты пишут серии другой сюжет (request пуст) или правят сценарий по просьбе владельца. Бесплатно:
+    новый сценарий придёт на одобрение. False — серию сейчас нельзя переписать."""
+    if post.kind != "episode" or post.status not in studio.EDITABLE or (request and not post.script):
+        return False
+    post.status = "generating"
+    await session.commit()
+    start_generation(post.id, request=request)
+    return True
+
+
+async def start_shooting(session: AsyncSession, post_id: int) -> ChannelPost | None:
+    """Платная съёмка одобренного сценария (или досъёмка после сбоя). None — уже снимается или нечего снимать."""
+    post = await studio.claim_shooting(session, post_id)
+    if post is not None:
+        start_generation(post.id)
+    return post
 
 
 async def create_auto_post(*, product_id: int | None = None, discount_id: int | None = None) -> None:
@@ -402,6 +499,10 @@ async def publish_and_report(bot: Bot, post_id: int, statuses: tuple[str, ...]) 
             return
         if await publish(bot, session, post):
             instagram_note = await publish_instagram(session, post)
+            if post.kind == "episode":
+                # Серия вышла: её события — в библию сериала, черновые кадры больше не нужны
+                await studio.on_published(session, post)
+                delete_parts(post)
             await _notify_admins(
                 bot, "\n".join(filter(None, [f"✅ {describe(post).capitalize()} опубликован в канале.", instagram_note]))
             )

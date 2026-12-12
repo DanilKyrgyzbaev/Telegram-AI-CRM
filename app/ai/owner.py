@@ -16,6 +16,8 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.manager import client
+from app.ai.studio_tools import STUDIO_TOOL_NAMES, STUDIO_TOOLS, run_studio_tool
+from app.ai.tooling import tool
 from app.config import get_settings
 from app.models import ChannelPost, Product
 from app.services import dashboard
@@ -23,6 +25,7 @@ from app.services.broadcasts import format_local, local_tz, utcnow
 from app.services.channel_posts import KIND_LABELS, STATUS_LABELS, start_generation
 from app.services.content_plan import create_daily_drafts, products_by_freshness
 from app.services.promo import current_promo, format_expires
+from app.services.studio import PORTRAIT_PRICE
 
 logger = logging.getLogger(__name__)
 
@@ -49,8 +52,13 @@ SYSTEM_PROMPT = """Ты — помощник владельца магазина
 - Для create_post товар особенно важен: в Instagram пост выходит с фото этого товара. Если пост про вещь,
   категорию или скидку на неё («скидки на тёплые брюки») — найди товар и передай номер. 0 в create_post — пост
   без товара (праздник, новости магазина): в Instagram он выйдет с фирменной карточкой вместо фото.
-- «Серия», «сериал», «следующая серия», «AI-видео с героями» — это create_episode. Серия платная (около $4)
-  и снимается 3–5 минут: делай её только по прямой просьбе владельца, одну за раз.
+- Ты же — глава AI-студии сериала «Своя в городе»: в студии шоураннер, режиссёр-оператор, кастинг и продюсер.
+  «Новая серия», «следующая серия» — create_episode: агенты пишут сценарий, он приходит владельцу на одобрение.
+  «Какие сценарии готовы», «что снимается» — studio_board; «покажи сценарий» — show_script.
+  Просьбы изменить сюжет или настроение — revise_script; точечные правки (реплика, план, длительность, кто носит
+  вещь) — edit_script. Актёры — list_actors / update_actor / remove_actor; библия сериала — get_bible / edit_bible.
+- Платно только approve_shooting (съёмка до ${budget:.0f}) и redraw_portrait (~${portrait:.2f}): вызывай их, только если владелец прямо
+  просит снимать конкретную серию или перерисовать портрет, и назови цену.
 - Черновики готовятся в фоне и приходят владельцу отдельными сообщениями с кнопками — так и скажи, текст за AI не пересказывай.
 - Ничего не выдумывай: цифры и факты бери только из инструментов.
 - Если просьба непонятна или инструментами её не сделать — коротко скажи, что умеешь.
@@ -61,44 +69,32 @@ SYSTEM_PROMPT = """Ты — помощник владельца магазина
 {links}"""
 
 
-def _tool(name: str, description: str, properties: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "name": name,
-        "description": description,
-        "strict": True,
-        "input_schema": {
-            "type": "object",
-            "properties": properties,
-            "required": list(properties),
-            "additionalProperties": False,
-        },
-    }
-
-
 PRODUCT_ID = {"type": "integer", "description": "Номер товара (#) из find_products; 0 — выбрать автоматически"}
 POST_ID = {"type": "integer", "description": "Номер поста (#)"}
 
 TOOLS = [
-    _tool("find_products", "Ищет товары каталога по словам в названии или категории. Пустой запрос — весь каталог.",
+    tool("find_products", "Ищет товары каталога по словам в названии или категории. Пустой запрос — весь каталог.",
           {"query": {"type": "string"}}),
-    _tool("create_post", "Черновик поста в Telegram-канал и Instagram: AI напишет текст по заданию.",
+    tool("create_post", "Черновик поста в Telegram-канал и Instagram: AI напишет текст по заданию.",
           {"task": {"type": "string", "description": "О чём пост, своими словами владельца"},
            "product_id": {"type": "integer", "description": "Номер товара (#) из find_products; 0 — пост без товара"}}),
-    _tool("create_story", "Черновик сторис для Instagram (картинка с фото товара, текстом и ценой).",
+    tool("create_story", "Черновик сторис для Instagram (картинка с фото товара, текстом и ценой).",
           {"product_id": PRODUCT_ID}),
-    _tool("create_reel", "Черновик видео Reels (12 с) из фото товара с плашками от AI — для Instagram и канала.",
+    tool("create_reel", "Черновик видео Reels (12 с) из фото товара с плашками от AI — для Instagram и канала.",
           {"product_id": PRODUCT_ID, "wish": {"type": "string", "description": "Пожелание к сценарию или пустая строка"}}),
-    _tool("create_episode", "Следующая серия AI-сериала «Своя в городе» (24 с, видео со звуком, герои в нашей вещи) — "
-          "для Instagram и канала. Платно, около $4.",
+    tool("create_episode", "Новая серия AI-сериала «Своя в городе»: агенты студии пишут сценарий (бесплатно) и присылают "
+          f"владельцу на одобрение. Снимать (платно, до ${get_settings().studio_budget_usd:.0f}) — отдельно, "
+          "approve_shooting.",
           {"product_id": PRODUCT_ID, "wish": {"type": "string", "description": "Пожелание к сюжету или пустая строка"}}),
-    _tool("prepare_today_plan", "Готовит черновики на сегодня по контент-плану (пост, сторис, Reels).", {}),
-    _tool("list_posts", "Последние посты, сторис и Reels: номер, тип, статус, о чём, когда.",
+    tool("prepare_today_plan", "Готовит черновики на сегодня по контент-плану (пост, сторис, Reels).", {}),
+    tool("list_posts", "Последние посты, сторис и Reels: номер, тип, статус, о чём, когда.",
           {"limit": {"type": "integer", "description": "Сколько показать, 1–20"}}),
-    _tool("rewrite_post", "AI заново пишет черновик (или пост с ошибкой) с учётом пожелания.",
+    tool("rewrite_post", "AI заново пишет черновик (или пост с ошибкой) с учётом пожелания.",
           {"post_id": POST_ID, "wish": {"type": "string", "description": "Что изменить или пустая строка"}}),
-    _tool("publish_post", "Публикует черновик сейчас (канал, Instagram). Только по прямой просьбе владельца.",
+    tool("publish_post", "Публикует черновик сейчас (канал, Instagram). Только по прямой просьбе владельца.",
           {"post_id": POST_ID}),
-    _tool("stats", "Статистика CRM: новые клиенты, сообщения, сканы QR, посты, промокод.", {}),
+    tool("stats", "Статистика CRM: новые клиенты, сообщения, сканы QR, посты, промокод.", {}),
+    *STUDIO_TOOLS,
 ]
 
 # История переписки с каждым админом (только текст: вопросы и итоговые ответы), живёт до перезапуска бота
@@ -148,7 +144,8 @@ async def _run_tool(name: str, args: dict[str, Any], session: AsyncSession, bot:
         if product is None:
             return "Товар не найден или у него нет артикула WB."
         post = await _new_post(session, kind="episode", product_id=product.id, topic=args["wish"])
-        return f"Снимаю серию #{post.id} с «{product.name}»; видео придёт владельцу через 3–5 минут."
+        return (f"Студия пишет серию #{post.id} с «{product.name}»; сценарий придёт владельцу на одобрение "
+                "через 1–3 минуты.")
 
     if name in ("create_post", "create_story", "create_reel"):
         product = await _product(session, args["product_id"])
@@ -216,6 +213,9 @@ async def _run_tool(name: str, args: dict[str, Any], session: AsyncSession, bot:
             + (f"\nПредупреждения: {'; '.join(d.warnings)}" if d.warnings else "")
         )
 
+    if name in STUDIO_TOOL_NAMES:
+        return await run_studio_tool(name, args, session)
+
     return f"Неизвестный инструмент {name}."
 
 
@@ -225,7 +225,10 @@ async def reply(session: AsyncSession, bot: Bot, admin_id: int, text: str) -> st
     # Прошлые реплики — только текстом; текущий ход с инструментами дописывается целиком, как вернул API
     messages: list[dict[str, Any]] = [*history, {"role": "user", "content": text}]
     now = format_local(utcnow(), "%d.%m.%Y %H:%M")
-    system = SYSTEM_PROMPT.format(shop=_shop(), links=get_settings().shop_links()) + f"\n\nСейчас {now} ({local_tz()})."
+    settings = get_settings()
+    system = SYSTEM_PROMPT.format(
+        shop=_shop(), links=settings.shop_links(), budget=settings.studio_budget_usd, portrait=PORTRAIT_PRICE,
+    ) + f"\n\nСейчас {now} ({local_tz()})."
 
     answer = ""
     for _ in range(MAX_STEPS):
