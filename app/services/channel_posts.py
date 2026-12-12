@@ -235,9 +235,9 @@ async def send_script_to_admins(bot: Bot, session: AsyncSession, post: ChannelPo
         rows.append([InlineKeyboardButton(text=f"🖼 Нарисовать раскадровку (~${cost:.2f})",
                                           callback_data=f"post:shoot:{post.id}")])
     current = quality.of(parse_script(post))
-    rows.append([InlineKeyboardButton(text=("✅ " if m.id == current.id else "") + m.label,
-                                      callback_data=f"post:q:{post.id}:{m.id}")
-                 for m in (quality.get(i) for i in quality.IDS)])
+    modes = [InlineKeyboardButton(text=("✅ " if m.id == current.id else "") + m.label,
+                                  callback_data=f"post:q:{post.id}:{m.id}") for m in (quality.get(i) for i in quality.IDS)]
+    rows += [modes[i:i + 2] for i in range(0, len(modes), 2)]
     rows.append([InlineKeyboardButton(text="🔄 Другой сюжет", callback_data=f"post:rewrite:{post.id}"),
                  InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}")])
     keyboard = InlineKeyboardMarkup(inline_keyboard=rows)

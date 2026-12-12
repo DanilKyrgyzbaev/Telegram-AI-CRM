@@ -1,4 +1,4 @@
-"""Режимы качества AI-студии (#33): быстрый, стандартный и кинематографичный ролик.
+"""Режимы качества AI-студии (#33): быстрый, стандартный, кинематографичный и длинный (до минуты) ролик.
 
 Режим задаёт всё, что влияет на цену и строгость: бюджет вместе с перерисовками и пересъёмками, длину и число сцен,
 сколько раз QC может перерисовать кадр, считать ли несходство лица с портретом браком, пересъёмку бракованных
@@ -52,11 +52,14 @@ FAST = QualityMode(id="fast", title="Быстрый", emoji="⚡", budget=3.0, r
                    frame_attempts=1, face_blocking=False, clip_retakes=False, check_clips=False)
 CINEMATIC = QualityMode(id="cinematic", title="Кино", emoji="🎬", budget=10.0, reserve=2.5, max_seconds=30,
                         max_scenes=5, frame_attempts=3, face_blocking=True, clip_retakes=True, check_clips=True)
-IDS = ("fast", "standard", "cinematic")
+# Длинная серия — до минуты: одно видео стоит ~$9 (60 с × $0.15), поэтому свой бюджет
+LONG = QualityMode(id="long", title="Длинный", emoji="📺", budget=12.0, reserve=0.5, max_seconds=60, max_scenes=10,
+                   frame_attempts=2, face_blocking=False, clip_retakes=True, check_clips=True)
+IDS = ("fast", "standard", "cinematic", "long")
 # Как владелец называет режим словами (команды бота, AI-помощник)
 ALIASES = {"быстр": "fast", "fast": "fast", "дешев": "fast", "стандарт": "standard", "обычн": "standard",
            "standard": "standard", "кино": "cinematic", "кинемат": "cinematic", "cinematic": "cinematic",
-           "дорог": "cinematic", "качеств": "cinematic"}
+           "дорог": "cinematic", "качеств": "cinematic", "длин": "long", "long": "long", "минут": "long"}
 
 # Цена кадра на fal.ai, $ — по модели картинок (неизвестная модель — по самой дорогой)
 FRAME_PRICES = {"fal-ai/nano-banana-pro": 0.15, "fal-ai/nano-banana-2": 0.08, "google/nano-banana-2.1": 0.08}
@@ -65,7 +68,7 @@ DEFAULT_FRAME_PRICE = 0.15
 
 def get(mode_id: str | None) -> QualityMode:
     """Режим по id; неизвестный — стандартный."""
-    return {"fast": FAST, "cinematic": CINEMATIC}.get(mode_id or DEFAULT) or _standard()
+    return {"fast": FAST, "cinematic": CINEMATIC, "long": LONG}.get(mode_id or DEFAULT) or _standard()
 
 
 def of(script: dict) -> QualityMode:

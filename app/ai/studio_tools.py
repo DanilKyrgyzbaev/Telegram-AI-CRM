@@ -37,9 +37,10 @@ STUDIO_TOOLS = [
          {"post_id": EPISODE_ID, "request": {"type": "string", "description": "Что изменить, словами владельца"}}),
     tool("edit_script", "Точная правка одного поля сценария без AI. scene ≥ 1 — поле сцены: line (реплика), speaker, "
          "characters (slug через запятую), action, place, location, shot (wide/medium/close_up/over_shoulder/insert), "
-         "camera, lighting, sound, duration (4/6/8). scene = 0 — поле серии: title, logline, caption, outfit, wearer "
+         "camera, lighting, sound, duration (4/6/8), brand (продакт-плейсмент Moodelle по-английски: пакеты, вывеска; "
+         "пусто — убрать). scene = 0 — поле серии: title, logline, caption, outfit, wearer "
          "(кто носит нашу вещь), summary, look (образ серии), costumes (строки «slug: одежда»), avoid (пункты по строкам), "
-         "quality (режим: fast / standard / cinematic — смета пересчитается), subtitles (да / нет — субтитры реплик в ролике). Описания для видео (action, place, location, camera, lighting, sound, outfit) "
+         "quality (режим: fast / standard / cinematic / long — смета пересчитается), subtitles (да / нет — субтитры реплик в ролике). Описания для видео (action, place, location, camera, lighting, sound, outfit) "
          "пиши по-английски.",
          {"post_id": EPISODE_ID, "scene": {"type": "integer"}, "field": {"type": "string"},
           "value": {"type": "string"}}),

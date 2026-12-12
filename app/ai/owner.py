@@ -84,9 +84,10 @@ SYSTEM_PROMPT = """Ты — помощник владельца магазина
 
 PRODUCT_ID = {"type": "integer", "description": "Номер товара (#) из find_products; 0 — выбрать автоматически"}
 POST_ID = {"type": "integer", "description": "Номер поста (#)"}
-QUALITY = {"type": "string", "enum": ["fast", "standard", "cinematic"],
-           "description": "Режим: fast — быстрый (до $3, 20 с, без пересъёмок), standard — обычный (до $5), "
-                          "cinematic — кино (до $10, строже QC и запас на пересъёмки). Не сказано — standard"}
+QUALITY = {"type": "string", "enum": ["fast", "standard", "cinematic", "long"],
+           "description": "Режим: fast — быстрый (до $3, 20 с, без пересъёмок), standard — обычный (до $5, 30 с), "
+                          "cinematic — кино (до $10, строже QC и запас на пересъёмки), long — длинная серия до минуты "
+                          "и 10 сцен (до $12). Не сказано — standard"}
 
 TOOLS = [
     tool("find_products", "Ищет товары каталога по словам в названии или категории. Пустой запрос — весь каталог.",

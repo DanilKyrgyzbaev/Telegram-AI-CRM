@@ -176,6 +176,9 @@
                 <input class="form-control" name="s{{ n }}_lighting" value="{{ s.lighting }}" {{ ro }}></div>
               <div class="col-md-6"><label class="form-label">Звуки сцены (без музыки)</label>
                 <input class="form-control" name="s{{ n }}_sound" value="{{ s.sound }}" {{ ro }}></div>
+              <div class="col-12"><label class="form-label">🛍 Бренд Moodelle в кадре (по-английски; пусто — без бренда)</label>
+                <input class="form-control" name="s{{ n }}_brand" value="{{ s.brand or '' }}" {{ ro }}
+                       placeholder="passers-by carry cream paper shopping bags with the black Moodelle logo"></div>
               {% if s.prompts %}
               <div class="col-12">
                 <div class="border rounded p-2 bg-light small">
