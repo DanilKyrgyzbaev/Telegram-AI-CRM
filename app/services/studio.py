@@ -416,7 +416,7 @@ async def script_text(session: AsyncSession, post: ChannelPost) -> str:
                  f"{total_seconds(script)} с")
     if missing:
         lines.append("🖼 Портрет нарисуется перед съёмкой: " + ", ".join(a.name for a in missing))
-    issues = [i["text"] for i in critic.get("issues") or [] if i.get("blocking")] + budget_issues(script, len(missing))
+    issues = blocking_issues(script, len(missing))
     if issues:
         lines.append("⚠️ Замечания: " + "; ".join(issues))
     # Советы продюсера, с которыми можно снимать, — владелец может попросить переписать с их учётом
@@ -453,6 +453,21 @@ def qc_text(script: dict[str, Any]) -> str:
     if note := (script.get("music") or {}).get("note"):
         lines.append(f"🎵 {note}")
     return "\n".join(lines)
+
+
+# Просьба к агентам, когда владелец жмёт «Исправить замечания продюсера»
+FIX_REQUEST = "Исправь замечания и учти советы продюсера; удачное сохрани."
+
+
+def blocking_issues(script: dict[str, Any], missing: int = 0) -> list[str]:
+    """Замечания, с которыми продюсер не советует снимать: его блокирующие и превышение бюджета или длины."""
+    critic = script.get("critic") or {}
+    return [i["text"] for i in critic.get("issues") or [] if i.get("blocking")] + budget_issues(script, missing)
+
+
+async def remarks(session: AsyncSession, post: ChannelPost) -> list[str]:
+    script = parse_script(post)
+    return blocking_issues(script, len(await missing_portraits(session, script))) if script.get("scenes") else []
 
 
 async def shoot_cost(session: AsyncSession, post: ChannelPost) -> float:

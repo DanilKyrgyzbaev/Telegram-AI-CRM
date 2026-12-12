@@ -135,8 +135,7 @@ class StudioView(BaseView):
         critic = script.get("critic") or {}
         return {
             "post": post, "script": script, "scenes": script.get("scenes") or [], "critic": critic,
-            "blocking": [i["text"] for i in critic.get("issues") or [] if i.get("blocking")]
-            + studio.budget_issues(script, len(missing)),
+            "blocking": studio.blocking_issues(script, len(missing)),
             "tips": [i["text"] for i in critic.get("issues") or [] if not i.get("blocking")],
             "cost": studio.estimate_cost(script, len(missing)), "seconds": studio.total_seconds(script),
             "missing": missing, "actors": actors, "names": {a.slug: a.name for a in actors},
@@ -207,6 +206,10 @@ class StudioView(BaseView):
             if await start_shooting(session, post.id) is None:
                 return _url("episode", post.id, err="Серию уже снимают или снимать нечего")
             return _url("episode", post.id, msg="Съёмка началась — 3–8 минут, видео придёт и в Telegram")
+        if action == "fix":
+            if not await restart_episode_script(session, post, studio.FIX_REQUEST):
+                return _url("episode", post.id, err="Эту серию сейчас нельзя переписать")
+            return _url("episode", post.id, msg="Агенты исправляют замечания продюсера — 1–3 минуты")
         if action in ("rewrite", "revise"):
             request = str(form.get("request", "")).strip() if action == "revise" else ""
             if action == "revise" and not request:

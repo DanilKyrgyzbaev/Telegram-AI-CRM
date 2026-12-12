@@ -37,8 +37,10 @@ STUDIO_TOOLS = [
          {"post_id": EPISODE_ID, "scene": {"type": "integer"}, "field": {"type": "string"},
           "value": {"type": "string"}}),
     tool("approve_shooting", "Запускает платную съёмку одобренного сценария (или досъёмку после сбоя). Только по прямой "
-         "просьбе владельца снимать конкретную серию; назови цену.",
-         {"post_id": EPISODE_ID}),
+         "просьбе владельца снимать конкретную серию; назови цену. Если у продюсера есть замечания, инструмент их "
+         "вернёт — перескажи владельцу и предложи исправить (revise_script); despite_remarks=true — только если "
+         "владелец после этого всё равно просит снимать.",
+         {"post_id": EPISODE_ID, "despite_remarks": {"type": "boolean"}}),
     tool("list_actors", "Актёры сериала: slug, имя, роль, характер, есть ли портрет.", {}, strict=False),
     tool("update_actor", "Добавляет актёра или меняет существующего (по slug). Пустая строка — поле не менять. "
          "appearance и voice — по-английски (их читает видеомодель), personality — по-русски. "
@@ -105,6 +107,10 @@ async def run_studio_tool(name: str, args: dict[str, Any], session: AsyncSession
             if not await restart_episode_script(session, post, args["request"].strip()):
                 return f"Серию #{post.id} сейчас нельзя переписать (статус «{status}»)."
             return f"Агенты переписывают сценарий #{post.id}; новый вариант придёт владельцу на одобрение."
+        if post.status == "script_ready" and not args.get("despite_remarks") and (
+                issues := await studio.remarks(session, post)):
+            return (f"Не снимаю: продюсер против серии #{post.id} — " + "; ".join(issues)
+                    + ". Предложи владельцу исправить замечания (revise_script) или снять всё равно.")
         claimed = await start_shooting(session, post.id)
         if claimed is None:
             return (f"Серию #{post.id} нельзя снимать сейчас (статус «{status}»): снимается одобренный сценарий "

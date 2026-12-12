@@ -202,11 +202,18 @@ async def _episode_failed(bot: Bot, post: ChannelPost, reason: str) -> None:
 async def send_script_to_admins(bot: Bot, session: AsyncSession, post: ChannelPost) -> None:
     """Сценарий серии на одобрение: съёмка (платная) начнётся только по кнопке «Снимать»."""
     cost = await studio.shoot_cost(session, post)
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"🎬 Снимать (~${cost:.2f})", callback_data=f"post:shoot:{post.id}")],
-        [InlineKeyboardButton(text="🔄 Другой сюжет", callback_data=f"post:rewrite:{post.id}"),
-         InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}")],
-    ])
+    rows = []
+    if (parse_script(post).get("critic") or {}).get("issues"):
+        rows.append([InlineKeyboardButton(text="🔧 Исправить замечания продюсера", callback_data=f"post:fix:{post.id}")])
+    if await studio.remarks(session, post):
+        # Продюсер против — съёмка через подтверждение (post:shootask)
+        rows.append([InlineKeyboardButton(text=f"⚠️ Снимать, несмотря на замечания (~${cost:.2f})",
+                                          callback_data=f"post:shootask:{post.id}")])
+    else:
+        rows.append([InlineKeyboardButton(text=f"🎬 Снимать (~${cost:.2f})", callback_data=f"post:shoot:{post.id}")])
+    rows.append([InlineKeyboardButton(text="🔄 Другой сюжет", callback_data=f"post:rewrite:{post.id}"),
+                 InlineKeyboardButton(text="🗑 Удалить", callback_data=f"post:delete:{post.id}")])
+    keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
     text = html.escape(await studio.script_text(session, post), quote=False)
     hint = (f"\n\nЧтобы поправить, напишите мне, например: «в серии #{post.id} сцена 2 — реплика короче» "
             "или «перепиши с учётом советов продюсера»")

@@ -31,8 +31,8 @@ from app.services.studio import DURATIONS, FRAME_PRICE, MAX_SCENES, MIN_SCENES, 
 
 logger = logging.getLogger(__name__)
 
-# Сколько раз продюсер может вернуть сценарий (каждый круг — 2–3 вызова Claude, около минуты)
-MAX_ROUNDS = 2
+# Сколько кругов «написали → продюсер проверил» (каждый круг — 2–3 вызова Claude, около минуты)
+MAX_ROUNDS = 3
 # Продюсер одобряет сценарий с этой оценки
 APPROVE_SCORE = 7
 
