@@ -171,13 +171,19 @@ def _frame_key(shoot: _Shoot, scene: dict[str, Any], first: str) -> str:
     return _fingerprint(get_settings().studio_image_model, scene.get("place"), scene.get("location"),
                         scene.get("action"), scene.get("shot"), scene.get("lighting"), people,
                         shoot.script.get("outfit"), shoot.wears(scene), shoot.script.get("look"), shoot.others(scene),
-                        shoot.avoid(), first)
+                        shoot.avoid(), _prompts(scene).get("keyframe"), first)
 
 
 def _clip_key(shoot: _Shoot, scene: dict[str, Any], frame_key: str) -> str:
     speaker = shoot.cast.get(scene.get("speaker", ""))
     return _fingerprint(frame_key, scene.get("action"), scene.get("camera"), scene.get("line"), scene.get("sound"),
-                        scene.get("duration", 8), speaker.voice if speaker else "", shoot.avoid())
+                        scene.get("duration", 8), speaker.voice if speaker else "", shoot.avoid(),
+                        _prompts(scene).get("motion"), _prompts(scene).get("sfx"))
+
+
+def _prompts(scene: dict[str, Any]) -> dict[str, str]:
+    """Промпты промпт-инженера для сцены (app/ai/prompter.py); пусто — сцена снимается по шаблону."""
+    return scene.get("prompts") or {}
 
 
 def _frame_prompt(shoot: _Shoot, scene: dict[str, Any], refs: list[str], fix: str) -> str:
@@ -187,11 +193,16 @@ def _frame_prompt(shoot: _Shoot, scene: dict[str, Any], refs: list[str], fix: st
     lines = [FRAME_STYLE]
     if script.get("look"):
         lines.append(f"Look of the episode: {script['look']}")
-    lines += [
-        f"Shot: {shot}. Lighting: {scene.get('lighting') or 'soft natural light'}.",
-        f"Scene: {scene.get('location') or scene.get('place', '')}. {scene.get('action', '')}",
-        f"Characters: {people}.",
-    ]
+    if keyframe := _prompts(scene).get("keyframe"):
+        # План уже в промпте инженера (он мог расширить кадр, чтобы вещь была видна) — шаблонный не дописываем,
+        # иначе промпт противоречит сам себе
+        lines += [keyframe, f"Characters: {people}."]
+    else:
+        lines += [
+            f"Shot: {shot}. Lighting: {scene.get('lighting') or 'soft natural light'}.",
+            f"Scene: {scene.get('location') or scene.get('place', '')}. {scene.get('action', '')}",
+            f"Characters: {people}.",
+        ]
     if shoot.wears(scene):
         lines.append(
             f"{cast[script['wearer']].name} wears: {script.get('outfit', '')}. The garment from the product photos "
@@ -273,8 +284,11 @@ async def _generate_clip(shoot: _Shoot, path: Path, scene: dict[str, Any], frame
         said = f"The speaker is {speaker.name}, {speaker.appearance}.{voice} Says in Russian: «{scene['line']}»"
     camera = f" Camera: {scene['camera']}." if scene.get("camera") else ""
     extra = f" Important: {fix}" if fix else ""
+    engineered = _prompts(scene)
+    action = engineered.get("motion") or f"{scene.get('action', '')}{camera}"
+    sound = engineered.get("sfx") or scene.get("sound", "")
     prompts = [
-        f"{scene.get('action', '')}{camera} {said} Sound: {scene.get('sound', '')}. {VIDEO_STYLE}{extra}",
+        f"{action} {said} Sound: {sound}. {VIDEO_STYLE}{extra}",
         f"The people in the image talk calmly with small natural gestures. {said} {VIDEO_STYLE}{extra}",
     ]
     negative = ", ".join([VIDEO_NEGATIVE, *shoot.avoid()])

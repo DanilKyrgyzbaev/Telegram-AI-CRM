@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.posts import RUBRICS, write_post
 from app.ai.series import parse_script
+from app.ai import prompter
 from app.ai.studio import make_script
 from app.config import get_settings
 from app.db import SessionLocal
@@ -265,7 +266,10 @@ async def shoot_episode(bot: Bot, post_id: int) -> None:
             # Новым героям сначала рисуем портреты — по ним рисуются все их кадры
             await studio.ensure_portraits(session, script)
             await _ensure_music(session, script)
-            await render_episode(post, script, await studio.cast_members(session, script))
+            cast = await studio.cast_members(session, script)
+            # Промпт-инженер пишет промпты для сцен без них (или изменённых) — по финальному сценарию
+            await prompter.ensure_prompts(script, cast)
+            await render_episode(post, script, cast)
         except Exception as e:
             # Любой сбой (в том числе сеть до fal.ai) — серия не должна зависнуть «снимается» без кнопок;
             # снятые сцены сохранены, «Доснять» доплатит только за недостающие
