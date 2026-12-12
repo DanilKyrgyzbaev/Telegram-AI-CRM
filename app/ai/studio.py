@@ -41,7 +41,8 @@ FILTER_RULES = """- Фильтры видеомодели отклоняют ф�
 - Без насилия, алкоголя, курения, интимных сцен, чужих брендов и реальных людей."""
 
 SHOWRUNNER_PROMPT = f"""Ты — шоураннер и сценарист короткого сериала «{SERIES_TITLE}» для Reels магазина одежды{{shop}}.
-Серия — {MIN_SCENES}–{{max_scenes}} сцен, всего до {{seconds}} секунд. Сериал смотрят ради героев и сюжета,
+Серия — {MIN_SCENES}–{{max_scenes}} сцен, всего до {{seconds}} секунд (жёсткий предел съёмки: даже если владелец просит
+длиннее — уложи лучшую историю в эти рамки, лишние сцены код всё равно обрежет). Сериал смотрят ради героев и сюжета,
 а наша вещь живёт в кадре.
 
 Как пишешь:
@@ -249,7 +250,8 @@ Reels, где решают первые 2 секунды. Критерии:
 score — от 1 до 10. verdict approve — если {APPROVE_SCORE}+ и нет блокирующих проблем, иначе revise.
 issues — что исправить: target story (сюжет, реплики, герои — шоураннеру), art (одежда, цвет, образ серии —
 арт-директору) или direction (планы, камера, свет, длительность — режиссёру); blocking — с этим нельзя снимать. Замечания автоматической проверки (если есть)
-всегда блокирующие. strengths — что удалось, одной фразой. Пиши по-русски."""
+всегда блокирующие. strengths — что удалось, одной фразой. Пиши по-русски.
+{{PRODUCER_RULES}}"""
 AD_PRODUCER_PROMPT = f"""Ты — продюсер рекламы магазина одежды. Оцени сценарий рекламного ролика (Reels) ДО платной съёмки,
 строго, по конверсии. Критерии:
 - первые 2 секунды цепляют (проблема, ситуация или эффектный кадр);
@@ -260,7 +262,19 @@ AD_PRODUCER_PROMPT = f"""Ты — продюсер рекламы магазин
 {FILTER_RULES}
 score 1–10; verdict approve — если {APPROVE_SCORE}+ и нет блокирующих проблем. issues — target story (сценарий, реплики,
 утверждения), art (одежда, цвет, образ) или direction (планы, камера, длительность); blocking — нельзя снимать.
-Замечания автоматической проверки — всегда блокирующие. strengths — что удалось. Пиши по-русски."""
+Замечания автоматической проверки — всегда блокирующие. strengths — что удалось. Пиши по-русски.
+{{PRODUCER_RULES}}"""
+# Чтобы доработка сходилась: продюсер не требует невозможного и не двигает планку от круга к кругу
+PRODUCER_RULES = """Как оценивать:
+- Рамки режима (сцен, секунд, бюджет) — жёсткий предел съёмки, команда не может его превысить: код обрежет лишнее.
+  Если пожелание владельца просит длиннее или больше сцен, чем позволяют рамки, — это НЕ замечание и не повод
+  снижать оценку; оценивай лучший сценарий в этих рамках.
+- Если даны замечания прошлого круга — сначала проверь, исправлены ли они. Исправленное не повторяй и оценку
+  за него подними. Не придумывай новых мелочей вместо исправленных.
+- blocking — только то, с чем съёмка правда выйдет с браком или не по фактам; вкусовые советы — не blocking.
+- Оценка — за то, насколько ролик хорош для Reels в этих рамках, а не за идеал."""
+PRODUCER_PROMPT = PRODUCER_PROMPT.replace("{PRODUCER_RULES}", PRODUCER_RULES)
+AD_PRODUCER_PROMPT = AD_PRODUCER_PROMPT.replace("{PRODUCER_RULES}", PRODUCER_RULES)
 VERDICT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -494,8 +508,21 @@ def _merge(brief: _Brief, story: dict[str, Any], art: dict[str, Any] | None,
     return script
 
 
-async def _producer(brief: _Brief, script: dict[str, Any], issues: list[str]) -> dict[str, Any] | None:
-    prompt = f"{brief.context}\n\nСценарий {'ролика' if brief.ad else 'серии'}:\n{_dump(script)}"
+def _limits(mode: quality.QualityMode) -> str:
+    durations = ", ".join(map(str, DURATIONS))
+    return (f"Рамки режима «{mode.title}»: не больше {mode.max_scenes} сцен, до {mode.max_seconds} секунд, "
+            f"бюджет ${mode.budget:.0f} (секунда видео ${VIDEO_PRICE_SEC:.2f}, кадр ~${quality.frame_price(mode):.2f}). "
+            f"Длительность сцены — только {durations} с (другую видеомодель не снимет): советуя удлинить сцену, "
+            "скажи, какую укоротить, чтобы уложиться в секунды и бюджет.")
+
+
+async def _producer(brief: _Brief, script: dict[str, Any], issues: list[str],
+                    previous: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    prompt = (f"{brief.context}\n\n{_limits(brief.mode)}\n\n"
+              f"Сценарий {'ролика' if brief.ad else 'серии'}:\n{_dump(script)}")
+    if previous and previous.get("issues"):
+        prompt += (f"\n\nЗамечания прошлого круга (оценка была {previous.get('score')}/10) — проверь, исправлены ли:\n"
+                   + "\n".join(f"- {i['text']}" for i in previous["issues"]))
     if issues:
         prompt += "\n\nАвтоматическая проверка нашла:\n" + "\n".join(f"- {i}" for i in issues)
     system = AD_PRODUCER_PROMPT if brief.ad else PRODUCER_PROMPT
@@ -507,7 +534,7 @@ def _notes(verdict: dict[str, Any], target: str) -> str:
 
 
 async def _one_round(session: AsyncSession, brief: _Brief, story: dict[str, Any], cast: list[StudioActor],
-                     art: dict[str, Any] | None, notes: dict[str, str],
+                     art: dict[str, Any] | None, notes: dict[str, str], previous: dict[str, Any] | None = None,
                      ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
     """Один круг студии: кастинг → арт-директор (если сюжет или его образ надо менять) → режиссёр → проверка кодом
     (длина, цена) → продюсер. Возвращает сценарий, вердикт и визуал арт-директора (для следующего круга)."""
@@ -519,7 +546,7 @@ async def _one_round(session: AsyncSession, brief: _Brief, story: dict[str, Any]
     missing = len(await studio.missing_portraits(session, script))
     studio.clamp_durations(script, missing)
     issues += studio.budget_issues(script, missing)
-    verdict = await _producer(brief, script, issues) or {
+    verdict = await _producer(brief, script, issues, previous) or {
         "score": 0, "verdict": "approve", "strengths": "", "issues": []
     }
     # Проблемы, которые код не смог починить, — тоже в замечания (их видит владелец)
@@ -567,8 +594,11 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
 
     best: dict[str, Any] | None = None
     art: dict[str, Any] | None = None
+    # Правка по замечаниям: продюсер сверяет со своими прошлыми замечаниями, а не оценивает с нуля
+    previous = (current or {}).get("critic")
     for round_no in range(1, MAX_ROUNDS + 1):
-        script, verdict, art = await _one_round(session, brief, story, cast, art, notes)
+        script, verdict, art = await _one_round(session, brief, story, cast, art, notes, previous)
+        previous = verdict
         script["critic"], script["number"] = {**verdict, "rounds": round_no}, number
         if ad:
             script["product_facts"] = facts
@@ -582,8 +612,8 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
         logger.info("Episode %s: producer returned script (score %s)", post.id, verdict["score"])
         notes = {"art": _notes(verdict, "art"), "direction": _notes(verdict, "direction")}
         if story_notes := _notes(verdict, "story"):
-            story = await writer(brief.context, script, "Продюсер вернул на доработку:\n" + story_notes,
-                                 brief.mode) or story
+            story = await writer(brief.context, script, "Продюсер вернул на доработку — исправь КАЖДЫЙ пункт, "
+                                 "остальное удачное сохрани:\n" + story_notes, brief.mode) or story
             # Новый сюжет — арт-директор заново одевает героев
             art = None
     return best if len(best["scenes"]) >= MIN_SCENES else None

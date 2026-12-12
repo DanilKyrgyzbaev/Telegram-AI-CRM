@@ -83,3 +83,23 @@ def test_recipe_change_checks_format_and_resets_duration():
     assert scene["duration"] == 4
     with pytest.raises(ValueError, match="неизвестный рецепт"):
         studio._value("recipe", "flying_drone", set())
+
+
+def test_producer_knows_mode_limits_and_checks_previous_notes(monkeypatch):
+    """Продюсер не требует длиннее рамок режима и сверяет свои прошлые замечания (доработка сходится)."""
+    import asyncio
+    from app.ai import studio as agents
+    from app.services import quality
+
+    seen = {}
+
+    async def fake_ask(role, system, prompt, schema, effort="medium", max_tokens=8192):
+        seen.update(system=system, prompt=prompt)
+        return {"score": 8, "verdict": "approve", "strengths": "", "issues": []}
+    monkeypatch.setattr(agents, "_ask", fake_ask)
+    brief = agents._Brief(context="ctx", style="", product="p", library="", mode=quality.FAST)
+    previous = {"score": 6, "issues": [{"target": "story", "text": "нет благодарности Максу", "blocking": False}]}
+    asyncio.run(agents._producer(brief, {"scenes": []}, [], previous))
+    assert "не больше 3 сцен, до 20 секунд" in seen["prompt"] and "только 4, 6, 8 с" in seen["prompt"]
+    assert "нет благодарности Максу" in seen["prompt"] and "6/10" in seen["prompt"]
+    assert "НЕ замечание" in seen["system"]
