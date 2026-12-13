@@ -21,14 +21,16 @@ from app.ai import owner, prompter
 from app.ai.series import parse_script
 from app.db import SessionLocal
 from app.models import ChannelPost, Product, StudioActor, StudioMessage, StudioTrack
-from app.services import ab_variants, fal, final_qc, jobs, keyframes, music, quality, shot_recipes, studio, wb_keyframes
+from app.services import ab_variants, fal, final_qc, references, jobs, keyframes, music, quality, shot_recipes, studio, wb_keyframes
 from app.config import get_settings
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import (
     STATUS_LABELS, allow_despite_qc, choose_variant, drop_scene, restart_episode_script, start_generation, start_shooting,
     start_variants, step_cost, step_message, storyboard,
 )
-from app.services.series_video import VIDEO_PRICE_SEC, delete_episode_files, episode_path, frame_path, variant_path
+from app.services.series_video import (
+    VIDEO_PRICE_SEC, delete_episode_files, episode_path, frame_path, parts_dir, variant_path,
+)
 
 TABS = {"episodes": "🎞 Серии", "chat": "💬 Чат со студией", "cast": "🎭 Актёры", "music": "🎵 Музыка",
         "bible": "📖 Библия и стиль"}
@@ -203,15 +205,46 @@ class StudioView(BaseView):
             })
         ready = keyframes.all_approved(script, keys, drawn)
         next_step = "shoot" if ready else "frames"
+        refs = await self._references_context(session, post, script)
         return {"board": board, "next_step": next_step, "step_cost": await step_cost(session, post, next_step),
                 "spend": script.get("spend") or {}, "any_rejected": any(s["status"] == "rejected" for s in states),
-                "any_drawn": bool(drawn)}
+                "any_drawn": bool(drawn), "refs": refs}
+
+    async def _references_context(self, session: AsyncSession, post: ChannelPost, script: dict) -> list[dict]:
+        """Листы персонажей и образец вещи (#59, #60): картинка (если нарисована) и замечание QC."""
+        if not references.enabled(script):
+            return []
+        cast = await studio.cast_members(session, script)
+        notes = script["refs"].get("notes") or {}
+        items = []
+        garment = references.garment_path(script)
+        if garment is not None:
+            items.append({"id": "garment", "name": "Вещь без модели", "note": notes.get("garment", ""),
+                          "image": f"/media/garments/{garment.stem}.jpg?v={int(garment.stat().st_mtime)}"
+                                   if garment.exists() else None})
+        for slug in references.characters(script, cast):
+            key = references.sheet_key(script, cast[slug])
+            path = references.sheet_path(parts_dir(post), key)
+            items.append({"id": slug, "name": cast[slug].name, "note": notes.get(slug, ""),
+                          "image": f"/media/episodes/{post.id}/sheets/{key}.jpg?v={int(path.stat().st_mtime)}"
+                                   if path.exists() else None})
+        return items
 
     async def _keyframe_action(self, session: AsyncSession, post: ChannelPost, action: str, form: FormData) -> str:
         if post.status not in ("storyboard", "failed"):
             return _url("episode", post.id, err="Раскадровку сейчас нельзя менять")
         script, keys, drawn, _ = await storyboard(session, post)
         scene = int(str(form.get("scene") or 0))
+        if action == "ref_redraw":
+            name = str(form.get("ref", ""))
+            cast = await studio.cast_members(session, script)
+            if name != "garment" and name not in references.characters(script, cast):
+                return _url("episode", post.id, err="Такого образца нет")
+            references.redraw(script, name)
+            post.script = json.dumps(script, ensure_ascii=False)
+            await session.commit()
+            return _url("episode", post.id, msg="Образец перерисуется вместе с кадрами, где он нужен, — нажмите "
+                                                "«Перерисовать отмеченные кадры»")
         if action == "kf_reject":
             try:
                 key = keyframes.reject(script, keys, scene, str(form.get("note", "")))
@@ -288,7 +321,7 @@ class StudioView(BaseView):
             if claimed is None:
                 return _url("episode", post.id, err="Серию уже снимают или снимать нечего")
             return _url("episode", post.id, msg=step_message(claimed, kind, await step_cost(session, claimed, kind)))
-        if action in ("kf_approve", "kf_approve_all", "kf_reject"):
+        if action in ("kf_approve", "kf_approve_all", "kf_reject", "ref_redraw"):
             return await self._keyframe_action(session, post, action, form)
         if action == "prompts":
             # Промпт-инженер пишет промпты заранее — посмотреть, что уйдёт в генераторы (съёмка возьмёт их же)

@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.series import LINE_LIMIT, SERIES_TITLE, episode_caption, parse_script
 from app.config import get_settings
 from app.models import AppSetting, ChannelPost, StudioActor, StudioTrack
-from app.services import fal, music, quality, shot_recipes, storyboard, wb_keyframes
+from app.services import fal, music, quality, references, shot_recipes, storyboard, wb_keyframes
 from app.services.shot_recipes import DURATIONS, SHOTS
 from app.services.broadcasts import utcnow
 from app.services.series_video import PORTRAIT_PRICE, VIDEO_PRICE_SEC, CastMember, episode_path
@@ -66,7 +66,7 @@ BIBLE_PROMPT_LIMIT = 6000
 
 # Какие поля сценария можно править руками (владелец в боте, позже — в админке)
 SCENE_FIELDS = ("recipe", "line", "speaker", "characters", "action", "place", "location", "shot", "camera", "lighting",
-                "sound", "duration", "brand")
+                "sound", "duration", "brand", "props")
 EPISODE_FIELDS = ("title", "logline", "caption", "outfit", "wearer", "summary", "look", "costumes", "avoid",
                   "quality", "subtitles")
 # В этих статусах сценарий ещё можно менять: после правки серию надо снять заново (снятые сцены не пропадут)
@@ -305,8 +305,10 @@ def estimate_cost(script: dict[str, Any], missing: int = 0) -> dict[str, float]:
     video = total_seconds(script) * VIDEO_PRICE_SEC
     portraits = missing * PORTRAIT_PRICE
     track = music.MUSIC_PRICE if music.needs_generation(script) else 0.0
-    return {"frames": frames, "video": video, "portraits": portraits, "music": track,
-            "total": frames + video + portraits + track}
+    # Листы персонажей и образец вещи (#59, #60) — один раз на серию (образец вещи может быть уже готов)
+    refs = references.planned(script) * quality.frame_price(quality.of(script))
+    return {"frames": frames, "video": video, "portraits": portraits, "music": track, "references": refs,
+            "total": frames + video + portraits + track + refs}
 
 
 def normalize(script: dict[str, Any], known: set[str]) -> list[str]:
