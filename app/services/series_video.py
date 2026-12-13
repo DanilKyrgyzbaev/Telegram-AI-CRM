@@ -31,7 +31,7 @@ from PIL import Image
 from app.ai import qc
 from app.config import get_settings
 from app.models import ChannelPost
-from app.services import ab_variants, assembly, fal, music, quality, wb_keyframes
+from app.services import ab_variants, assembly, fal, music, quality, references, wb_keyframes
 from app.services.reel_video import END_SECONDS, FPS, HEIGHT, WIDTH, ReelError, _end_card, _render_lock
 from app.services.wb_images import product_photo, product_photos
 
@@ -158,6 +158,9 @@ class _Shoot:
     # «Чистое» фото товара без надписей — из него собираются товарные кадры (#32)
     hero: bytes | None = None
     report: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Образцы (#59, #60): вещь без модели и листы персонажей серии — кадры рисуются по ним
+    garment: bytes | None = None
+    sheets: dict[str, bytes] = field(default_factory=dict)
 
     @property
     def mode(self) -> quality.QualityMode:
@@ -247,7 +250,9 @@ def _frame_key(shoot: _Shoot, scene: dict[str, Any], first: str) -> str:
                         # Бренд — только если есть: отпечатки прежних сцен без бренда не меняются
                         *([scene["brand"]] if scene.get("brand") else []),
                         # Предметы в руках — только если режиссёр их задал (#62): прежние кадры целы
-                        *([scene["props"]] if scene.get("props") else []))
+                        *([scene["props"]] if scene.get("props") else []),
+                        # Образцы — только у серий, где они включены (#59, #60)
+                        *references.scene_key(shoot.script, shoot.cast, scene))
 
 
 def _clip_key(shoot: _Shoot, scene: dict[str, Any], frame_key: str) -> str:
@@ -303,14 +308,25 @@ def _frame_prompt(shoot: _Shoot, scene: dict[str, Any], refs: list[str], fix: st
 
 async def _draw(shoot: _Shoot, scene: dict[str, Any], previous: bytes | None, fix: str) -> bytes:
     images, refs = [], []
-    # Фото товара — только если в кадре тот, кто его носит: иначе модель оденет в нашу вещь кого-то другого
+    # Вещь — только если в кадре тот, кто её носит: иначе модель оденет в нашу вещь кого-то другого.
+    # Образец без модели лучше фото WB: с фото генератор копирует и волосы модели (#60)
     if shoot.wears(scene):
-        for photo in shoot.photos:
-            images.append(fal.data_uri(photo))
-            refs.append(f"image {len(images)} — product photo, use ONLY the clothes, do not copy the person")
+        if shoot.garment:
+            images.append(fal.data_uri(shoot.garment))
+            refs.append(f"image {len(images)} — the product garment alone: exact color, fabric, cut, length and "
+                        "details (there is no person in it)")
+        else:
+            for photo in shoot.photos:
+                images.append(fal.data_uri(photo))
+                refs.append(f"image {len(images)} — product photo, use ONLY the clothes, do not copy the person")
     for slug in scene["characters"]:
         member = shoot.cast.get(slug)
-        if member and member.portrait:
+        if slug in shoot.sheets:
+            # Лист персонажа: лицо, причёска, телосложение и костюм этой серии — одинаковые во всех сценах (#59)
+            images.append(fal.data_uri(shoot.sheets[slug]))
+            refs.append(f"image {len(images)} — {member.name}'s character sheet: the same face, ethnicity, hair, "
+                        "build and exactly these clothes")
+        elif member and member.portrait:
             images.append(fal.data_uri(member.portrait))
             refs.append(f"image {len(images)} — {member.name}'s face, ethnicity, hair and build: keep them identical")
     if scene.get("brand"):
@@ -702,6 +718,12 @@ async def draw_keyframes(post: ChannelPost, script: dict[str, Any], cast: dict[s
         # Фото не скачалось — товарные кадры нарисует модель по референсам
         script["wb_photo"] = 0
     script["qc"] = shoot.report
+    if references.enabled(script):
+        # Образцы — до кадров: все кадры серии рисуются по одним и тем же листам персонажей и вещи
+        await on_stage("references")
+        refs = await references.ensure(script, cast, photos, parts_dir(post),
+                                       lambda kind, amount: add_spend(script, kind, amount))
+        shoot.garment, shoot.sheets = refs["garment"], refs["sheets"]
     keys = frame_keys(script, cast)
     paths = [frame_path(post, k) for k in keys]
     notes = notes or {}

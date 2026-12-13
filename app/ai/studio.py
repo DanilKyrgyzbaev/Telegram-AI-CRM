@@ -675,6 +675,8 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
         script, verdict, art = await _one_round(session, brief, story, cast, art, notes, previous)
         previous = verdict
         script["critic"], script["number"] = {**verdict, "rounds": round_no}, number
+        # Листы персонажей и образец вещи (#59, #60): счётчики перерисовок владельца переживают переписывание
+        script["refs"] = {**((current or {}).get("refs") or {}), "product": post.product.id}
         if ad:
             script["product_facts"] = facts
             # Товарные кадры — из «чистого» фото карточки WB (без надписей), если AI его нашёл для сайта (#32)

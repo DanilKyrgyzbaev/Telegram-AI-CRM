@@ -27,10 +27,10 @@ from app.instagram import api as instagram
 from app.models import ChannelPost, StudioJob
 from app.services.broadcasts import format_local, utcnow
 from app.services.reel_video import ReelError, parse_reel, reel_video
-from app.services import ab_variants, fal, final_qc, jobs, keyframes, music, quality, studio, wb_keyframes
+from app.services import ab_variants, fal, final_qc, jobs, references, keyframes, music, quality, studio, wb_keyframes
 from app.services.series_video import (
     PORTRAIT_PRICE, EpisodeError, add_spend, delete_episode_files, delete_parts, draw_keyframes, episode_path,
-    clip_paths, delete_variants, frame_keys, frame_path, render_episode, render_variant, variant_path,
+    clip_paths, delete_variants, frame_keys, frame_path, parts_dir, render_episode, render_variant, variant_path,
 )
 from app.services.wb_images import product_photos
 from app.services.music import MUSIC_PRICE
@@ -327,6 +327,24 @@ async def run_frames_job(bot: Bot, job: StudioJob, stage: Callable[[str], Awaita
         await send_storyboard_to_admins(bot, session, post)
 
 
+def _reference_media(post: ChannelPost, script: dict, cast: dict) -> list[InputMediaPhoto]:
+    """Листы персонажей и образец вещи для альбома в Telegram (до 10 штук) с замечаниями QC."""
+    if not references.enabled(script):
+        return []
+    notes = script["refs"].get("notes") or {}
+    items = []
+    garment = references.garment_path(script)
+    if garment is not None and garment.exists():
+        items.append((garment, "Вещь без модели", notes.get("garment", "")))
+    for slug in references.characters(script, cast):
+        path = references.sheet_path(parts_dir(post), references.sheet_key(script, cast[slug]))
+        if path.exists():
+            items.append((path, f"Лист персонажа: {cast[slug].name}", notes.get(slug, "")))
+    return [InputMediaPhoto(media=BufferedInputFile(path.read_bytes(), path.name),
+                            caption=(title + (f"\nQC: {note}" if note else ""))[:1000])
+            for path, title, note in items[:10]]
+
+
 async def send_storyboard_to_admins(bot: Bot, session: AsyncSession, post: ChannelPost) -> None:
     """Раскадровка в Telegram: альбом кадров с подписями и кнопки «одобрить все и оживить» / «перерисовать кадр»."""
     script, keys, drawn, states = await storyboard(session, post)
@@ -355,8 +373,12 @@ async def send_storyboard_to_admins(bot: Bot, session: AsyncSession, post: Chann
     text = (f"🖼 Раскадровка серии #{post.id} «{html.escape(script.get('title', ''))}» — посмотрите кадры.\n"
             f"Потрачено на кадры: ${spent:.2f}. Оживление (Veo) начнётся только после одобрения всех кадров.\n"
             f"Перерисовать с пожеланием — напишите мне: «серия {post.id}, кадр 2: Аня с чёлкой, без каски».")
+    sheets = _reference_media(post, script, await studio.cast_members(session, script))
     for chat_id in get_settings().admin_ids:
         try:
+            if sheets:
+                # Сначала образцы (#59, #60): по ним нарисованы кадры — так видно, откуда взялись лица и одежда
+                await bot.send_media_group(chat_id, sheets)
             if media:
                 await bot.send_media_group(chat_id, media)
             await bot.send_message(chat_id, text, parse_mode="HTML",
@@ -665,7 +687,8 @@ async def step_cost(session: AsyncSession, post: ChannelPost, kind: str) -> floa
         # Кадры из фото WB бесплатные — считаем только те, что рисует модель
         to_draw = [k for k, scene in zip(keys, script.get("scenes") or [])
                    if k not in drawn and wb_keyframes.keyframe_source(scene, script) == "generated"]
-        return studio.keyframes_cost(len(to_draw), len(await studio.missing_portraits(session, script)), script)
+        refs = references.to_draw(script, await studio.cast_members(session, script), parts_dir(post))
+        return studio.keyframes_cost(len(to_draw) + refs, len(await studio.missing_portraits(session, script)), script)
     cost = studio.estimate_cost(script)
     return cost["video"] + cost["music"]
 
