@@ -30,6 +30,13 @@
           </div>
         {% elif post.status == "failed" and post.error %}
           <div class="alert alert-danger mt-3 mb-0">⚠️ {{ post.error }}{% if scenes %} — снятые сцены сохранены, «Снимать» доплатит только за недостающие.{% endif %}</div>
+          {% for n in script.moderated or [] %}
+          <form method="POST" class="d-inline-block mt-2 me-2"
+                onsubmit="return confirm('Убрать сцену {{ n }} и склеить серию без неё (бесплатно)?')">
+            <input type="hidden" name="action" value="drop_scene"><input type="hidden" name="scene" value="{{ n }}">
+            <button class="btn btn-sm btn-outline-danger">✂️ Убрать сцену {{ n }}</button>
+          </form>
+          {% endfor %}
         {% endif %}
       </div>
     </div>

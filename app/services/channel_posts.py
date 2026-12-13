@@ -502,7 +502,46 @@ async def fail_shoot_job(bot: Bot, job: StudioJob, reason: str) -> None:
             return
         post.status, post.error = "failed", reason
         await session.commit()
+        if moderated := parse_script(post).get("moderated"):
+            await _scenes_moderated(bot, post, moderated)
+            return
         await _episode_failed(bot, post, reason)
+
+
+async def _scenes_moderated(bot: Bot, post: ChannelPost, scenes: list[int]) -> None:
+    """Фильтр отклонил сцены (#64): по каждой — убрать её или перерисовать кадр; остальные ролики уже сняты."""
+    rows = [[InlineKeyboardButton(text=f"✂️ Убрать сцену {n}", callback_data=f"post:dropscene:{post.id}:{n}"),
+             InlineKeyboardButton(text=f"🖼 Перерисовать кадр {n}", callback_data=f"post:kfredo:{post.id}:{n}")]
+            for n in scenes]
+    rows.append([InlineKeyboardButton(text="🗑 Удалить серию", callback_data=f"post:delete:{post.id}")])
+    listed = ", ".join(map(str, scenes))
+    await _notify_admins(
+        bot, f"⚠️ Серия #{post.id}: фильтр видеомодели отклонил {'сцену' if len(scenes) == 1 else 'сцены'} {listed} "
+             "(за отклонённые попытки fal не платим). Остальные ролики сняты и сохранены.\n"
+             "Убрать сцену — серия склеится без неё бесплатно; перерисовать кадр — новый кадр (~$0.15), "
+             "одобрите его и оживите.",
+        InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+async def drop_scene(session: AsyncSession, post: ChannelPost, n: int) -> str | None:
+    """Убирает сцену n из сценария (одобрения и снятые ролики остальных сцен целы). Причина отказа или None."""
+    if post.kind not in studio.STUDIO_KINDS or post.status not in ("failed", "storyboard", "script_ready"):
+        return "сцену сейчас нельзя убрать"
+    script = parse_script(post)
+    scenes = script.get("scenes") or []
+    if not 1 <= n <= len(scenes):
+        return f"в серии {len(scenes)} сцен(ы)"
+    if len(scenes) <= studio.MIN_SCENES:
+        return f"меньше {studio.MIN_SCENES} сцен оставить нельзя"
+    scenes.pop(n - 1)
+    # Отчёт QC — по номерам сцен: сцены после убранной сдвигаются на одну
+    script["qc"] = {str(int(k) - 1 if int(k) > n else int(k)): v for k, v in (script.get("qc") or {}).items()
+                    if int(k) != n}
+    script["moderated"] = [m - 1 if m > n else m for m in script.get("moderated") or [] if m != n]
+    post.script = json.dumps(script, ensure_ascii=False)
+    await session.commit()
+    return None
 
 
 async def notify_job_retry(bot: Bot, job: StudioJob, reason: str, when) -> None:
