@@ -15,7 +15,8 @@ from app.models import ChannelPost, Product, StudioActor, StudioTrack
 from app.services.post_card import post_card
 from app.services.reel_video import ReelError, reel_video
 from app.services import ab_variants
-from app.services.series_video import episode_path, frame_path, variant_path
+from app.services.references import garments_dir
+from app.services.series_video import episode_path, frame_path, parts_dir, variant_path
 from app.services.music import music_file
 from app.services.studio import portrait_path
 from app.services.story_image import story_image
@@ -176,6 +177,32 @@ async def music_track(track_id: int, session: AsyncSession = Depends(get_session
     if path is None:
         raise HTTPException(status_code=404)
     return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@router.get("/media/episodes/{post_id}/sheets/{key}.jpg")
+async def episode_sheet(post_id: int, key: str = Path(pattern=r"^[0-9a-f]{12}$"),
+                        session: AsyncSession = Depends(get_session)) -> FileResponse:
+    """Лист персонажа серии (#59) — для просмотра во вкладке AI Studio."""
+    post = await session.get(ChannelPost, post_id)
+    if post is None or post.kind not in ("episode", "ad"):
+        raise HTTPException(status_code=404)
+    # Файл берём из списка листов в папке серии, а не собираем путь из адреса запроса
+    wanted = f"sheet-{key}.jpg"
+    path = next((p for p in parts_dir(post).glob("sheet-*.jpg") if p.name == wanted), None)
+    if path is None:
+        raise HTTPException(status_code=404)
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
+
+
+@router.get("/media/garments/{key}.jpg")
+async def garment_reference(key: str = Path(pattern=r"^[0-9a-f]{12}$")) -> FileResponse:
+    """Образец вещи без модели (#60) — для просмотра во вкладке AI Studio. Файл — из списка папки образцов."""
+    wanted = f"{key}.jpg"
+    folder = garments_dir()
+    path = next((p for p in folder.glob("*.jpg") if p.name == wanted), None) if folder.exists() else None
+    if path is None:
+        raise HTTPException(status_code=404)
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
 
 
 @router.get("/media/episodes/{post_id}/frames/{key}.jpg")

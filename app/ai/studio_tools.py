@@ -14,7 +14,7 @@ from app.ai.tooling import tool
 from app.models import ChannelPost, StudioActor
 import json
 
-from app.services import ab_variants, fal, jobs, keyframes, music, studio
+from app.services import ab_variants, fal, jobs, keyframes, music, references, studio
 from app.services.series_video import frame_path
 from app.services.channel_posts import (
     STATUS_LABELS, choose_variant, restart_episode_script, start_shooting, start_variants, step_cost, step_message,
@@ -51,8 +51,12 @@ STUDIO_TOOLS = [
          {"post_id": EPISODE_ID, "despite_remarks": {"type": "boolean"}}),
     tool("review_keyframes", "Раскадровка серии (ключевые кадры до оживления): status — показать состояние кадров; "
          "approve_all — одобрить все нарисованные кадры и начать оживление (платно, назови цену); approve — одобрить "
-         "кадр scene; reject — перерисовать кадр scene с пожеланием note (по-английски для генератора, коротко).",
-         {"post_id": EPISODE_ID, "action": {"type": "string", "enum": ["status", "approve_all", "approve", "reject"]},
+         "кадр scene; reject — перерисовать кадр scene с пожеланием note (по-английски для генератора, коротко); "
+         "redraw_reference — перерисовать лист персонажа (reference = slug героя) или образец вещи (reference = "
+         "garment) и все кадры с ним — платно, назови цену.",
+         {"post_id": EPISODE_ID,
+          "action": {"type": "string", "enum": ["status", "approve_all", "approve", "reject", "redraw_reference"]},
+          "reference": {"type": "string", "description": "slug героя или garment (для redraw_reference), иначе пусто"},
           "scene": {"type": "integer", "description": "Номер сцены (для approve / reject), иначе 0"},
           "note": {"type": "string", "description": "Пожелание к перерисовке или пустая строка"}}),
     tool("ab_variants", "A/B-варианты снятого черновика (бесплатно: собираются из уже снятых сцен, другой порядок, "
@@ -229,7 +233,12 @@ async def _review_keyframes(session: AsyncSession, args: dict[str, Any]) -> str:
             for s in states)
     if post.status not in ("storyboard", "failed"):
         return f"Раскадровку #{post.id} сейчас нельзя менять (статус «{STATUS_LABELS.get(post.status, post.status)}»)."
-    if action == "reject":
+    if action == "redraw_reference":
+        name = str(args.get("reference") or "").strip().lower()
+        if name != "garment" and name not in references.characters(script, await studio.cast_members(session, script)):
+            return f"Образца «{name}» в серии нет — есть листы героев сцен и garment."
+        references.redraw(script, name)
+    elif action == "reject":
         try:
             key = keyframes.reject(script, keys, scene, str(args.get("note", "")))
         except ValueError as e:
