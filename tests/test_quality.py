@@ -161,3 +161,12 @@ def test_changing_mode_reclamps_the_script(db, budget):
         assert post.quality == "fast" and saved["quality"] == "fast"
         assert studio.total_seconds(saved) <= 20
     db(test)
+
+
+def test_long_mode_has_reserve_for_fixes_and_owner_sees_budget_overrun():
+    from app.services import channel_posts
+    mode = quality.get("long")
+    assert mode.reserve >= 3 and mode.frame_attempts == 3
+    assert channel_posts.budget_note({"quality": "long", "spend": {"total": 4.0}}, 9.0) == ""
+    note = channel_posts.budget_note({"quality": "long", "spend": {"total": 14.0}}, 2.7)
+    assert "Уже потрачено $14.00" in note and "$16.70" in note

@@ -399,18 +399,16 @@ async def _generate_clip(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any
     base_negative = VIDEO_NEGATIVE.replace("logo, ", "") if scene.get("brand") else VIDEO_NEGATIVE
     negative = ", ".join([base_negative, *shoot.avoid()])
     for attempt, prompt in enumerate(prompts):
-        shoot.spent(n, "video", int(scene.get("duration", 8)) * VIDEO_PRICE_SEC)
         try:
             result = await fal.run(VIDEO_MODEL, {
                 "prompt": prompt, "negative_prompt": negative, "image_url": fal.data_uri(frame),
                 "aspect_ratio": "9:16", "duration": f"{scene.get('duration', 8)}s", "resolution": "720p",
                 "generate_audio": True,
             })
+            # Трата — только за выполненный запрос: fal не берёт деньги за отклонённые фильтром и упавшие (#65)
+            shoot.spent(n, "video", int(scene.get("duration", 8)) * VIDEO_PRICE_SEC)
             break
         except fal.FalError as e:
-            if e.moderated:
-                # fal не берёт деньги за запрос, отклонённый фильтром, — в тратах серии его тоже нет
-                shoot.spent(n, "video", -int(scene.get("duration", 8)) * VIDEO_PRICE_SEC)
             if not e.moderated or attempt == len(prompts) - 1:
                 raise
             logger.warning("Episode clip %s moderated, retrying calm version", path)

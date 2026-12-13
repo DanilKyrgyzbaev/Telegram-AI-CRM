@@ -60,7 +60,7 @@ def test_moderated_scene_keeps_other_clips_and_refunds_spend(tmp_path, monkeypat
     clips = series_video.clip_paths(post, script, cast)
     assert clips[0].exists() and clips[2].exists() and not clips[1].exists()
     # Отклонённые попытки сцены 2 (обычная и спокойная) не считаются тратами
-    assert script["spend"]["scenes"]["2"] == 0 and script["spend"]["video"] == pytest.approx(2 * 4 * 0.15)
+    assert script["spend"]["scenes"].get("2", 0) == 0 and script["spend"]["video"] == pytest.approx(2 * 4 * 0.15)
 
 
 def test_drop_scene_shifts_qc_and_keeps_minimum(db, monkeypatch):

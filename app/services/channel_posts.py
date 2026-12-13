@@ -690,11 +690,24 @@ async def start_shooting(session: AsyncSession, post_id: int) -> tuple[ChannelPo
 
 
 def step_message(post: ChannelPost, kind: str, cost: float) -> str:
-    """Что запущено по «Снимать» — для владельца."""
+    """Что запущено по «Снимать» — для владельца, с предупреждением, если серия выходит за бюджет режима."""
     if kind == "frames":
-        return (f"🖼 Рисую раскадровку серии #{post.id} (~${cost:.2f}) — пришлю кадры на одобрение через 1–3 минуты. "
+        text = (f"🖼 Рисую раскадровку серии #{post.id} (~${cost:.2f}) — пришлю кадры на одобрение через 1–3 минуты. "
                 "Оживлять (платно) начну только после вашего «Одобрить».")
-    return f"🎬 Оживляю одобренные кадры серии #{post.id} (~${cost:.2f}) — пришлю видео через 3–8 минут."
+    else:
+        text = f"🎬 Оживляю одобренные кадры серии #{post.id} (~${cost:.2f}) — пришлю видео через 3–8 минут."
+    return text + budget_note(parse_script(post) if post.script else {}, cost)
+
+
+def budget_note(script: dict, cost: float) -> str:
+    """Предупреждение, если с этим шагом серия выйдет за бюджет режима (#65): перерисовки и пересъёмки по просьбе
+    владельца бюджетом не ограничены — владелец должен видеть, сколько уже ушло."""
+    mode = quality.of(script)
+    spent = float((script.get("spend") or {}).get("total", 0.0))
+    if spent + cost <= mode.budget:
+        return ""
+    return (f"\n⚠️ Уже потрачено ${spent:.2f}; с этим шагом будет ~${spent + cost:.2f} — больше бюджета режима "
+            f"«{mode.title}» (${mode.budget:.0f}).")
 
 
 async def step_cost(session: AsyncSession, post: ChannelPost, kind: str) -> float:
