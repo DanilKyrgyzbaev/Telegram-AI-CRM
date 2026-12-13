@@ -53,8 +53,9 @@ FAST = QualityMode(id="fast", title="Быстрый", emoji="⚡", budget=3.0, r
 CINEMATIC = QualityMode(id="cinematic", title="Кино", emoji="🎬", budget=10.0, reserve=2.5, max_seconds=30,
                         max_scenes=5, frame_attempts=3, face_blocking=True, clip_retakes=True, check_clips=True)
 # Длинная серия — до минуты: одно видео стоит ~$9 (60 с × $0.15), поэтому свой бюджет
-LONG = QualityMode(id="long", title="Длинный", emoji="📺", budget=12.0, reserve=0.5, max_seconds=60, max_scenes=10,
-                   frame_attempts=2, face_blocking=False, clip_retakes=True, check_clips=True)
+# Запас $3: в серии #24 запаса $0.5 не хватило — замечания QC к кадрам и роликам остались неисправленными (#65)
+LONG = QualityMode(id="long", title="Длинный", emoji="📺", budget=15.0, reserve=3.0, max_seconds=60, max_scenes=10,
+                   frame_attempts=3, face_blocking=False, clip_retakes=True, check_clips=True)
 IDS = ("fast", "standard", "cinematic", "long")
 # Как владелец называет режим словами (команды бота, AI-помощник)
 ALIASES = {"быстр": "fast", "fast": "fast", "дешев": "fast", "стандарт": "standard", "обычн": "standard",

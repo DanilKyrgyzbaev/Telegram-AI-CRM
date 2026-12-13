@@ -9,7 +9,7 @@ from app.config import get_settings
 from app.models import ChannelPost, Product
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import (
-    allow_despite_qc, choose_variant, describe, publish_and_report, restart_episode_script, send_script_to_admins,
+    allow_despite_qc, choose_variant, describe, drop_scene, publish_and_report, restart_episode_script, send_script_to_admins,
     start_generation, start_shooting, start_variants, step_cost, step_message, storyboard, variants_keyboard,
 )
 from app.services.content_plan import create_daily_drafts, products_by_freshness
@@ -322,6 +322,26 @@ async def keyframes_redraw(callback: CallbackQuery, session: AsyncSession) -> No
         return
     await callback.answer(f"Перерисовываю кадр {scene}…")
     await callback.message.answer(f"🔁 Перерисовываю кадр {scene} серии #{post.id} — одобренные кадры не трогаю.")
+
+
+@router.callback_query(F.data.startswith("post:dropscene:"))
+async def post_drop_scene(callback: CallbackQuery, session: AsyncSession) -> None:
+    # Сцену отклонил фильтр видеомодели — убираем её и склеиваем серию из остальных роликов (#64)
+    _, _, post_id, scene = callback.data.split(":")
+    post = await session.get(ChannelPost, int(post_id))
+    if post is None:
+        await callback.answer("Серия не найдена.", show_alert=True)
+        return
+    if reason := await drop_scene(session, post, int(scene)):
+        await callback.answer(reason[:190], show_alert=True)
+        return
+    await callback.message.edit_reply_markup(reply_markup=None)
+    post, kind = await start_shooting(session, post.id)
+    if post is None:
+        await callback.answer("Сцена убрана, но серия уже в работе.", show_alert=True)
+        return
+    await callback.answer(f"Сцена {scene} убрана")
+    await callback.message.answer(step_message(post, kind, await step_cost(session, post, kind)))
 
 
 @router.callback_query(F.data.startswith("post:delete:"))

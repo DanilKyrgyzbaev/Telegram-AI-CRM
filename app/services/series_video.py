@@ -97,6 +97,17 @@ class EpisodeError(ReelError):
     """Серию не удалось снять или собрать (для бота это такая же ошибка видео, как у Reels)."""
 
 
+class SceneModerated(EpisodeError):
+    """Фильтр видеомодели отклонил сцены (#64): остальные ролики сняты и сохранены — владелец решает, убрать
+    сцену или перерисовать её кадр. Номера сцен — в scenes и в script["moderated"]."""
+
+    def __init__(self, scenes: list[int]) -> None:
+        self.scenes = scenes
+        listed = ", ".join(map(str, scenes))
+        super().__init__(f"фильтр видеомодели отклонил {'сцену' if len(scenes) == 1 else 'сцены'} {listed} — "
+                         "остальные ролики сняты и сохранены. Уберите сцену или перерисуйте её кадр")
+
+
 def episodes_dir() -> Path:
     path = Path(get_settings().media_dir) / "episodes"
     path.mkdir(parents=True, exist_ok=True)
@@ -388,13 +399,14 @@ async def _generate_clip(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any
     base_negative = VIDEO_NEGATIVE.replace("logo, ", "") if scene.get("brand") else VIDEO_NEGATIVE
     negative = ", ".join([base_negative, *shoot.avoid()])
     for attempt, prompt in enumerate(prompts):
-        shoot.spent(n, "video", int(scene.get("duration", 8)) * VIDEO_PRICE_SEC)
         try:
             result = await fal.run(VIDEO_MODEL, {
                 "prompt": prompt, "negative_prompt": negative, "image_url": fal.data_uri(frame),
                 "aspect_ratio": "9:16", "duration": f"{scene.get('duration', 8)}s", "resolution": "720p",
                 "generate_audio": True,
             })
+            # Трата — только за выполненный запрос: fal не берёт деньги за отклонённые фильтром и упавшие (#65)
+            shoot.spent(n, "video", int(scene.get("duration", 8)) * VIDEO_PRICE_SEC)
             break
         except fal.FalError as e:
             if not e.moderated or attempt == len(prompts) - 1:
@@ -734,7 +746,14 @@ async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[s
         *(_clip(shoot, p, i + 1, s, f) for i, (p, s, f) in enumerate(zip(clip_paths, scenes, frames))),
         return_exceptions=True,
     )
+    moderated = [i + 1 for i, r in enumerate(clips) if isinstance(r, fal.FalError) and r.moderated]
+    others = [r for r in clips if isinstance(r, BaseException) and not (isinstance(r, fal.FalError) and r.moderated)]
+    if moderated and not others:
+        # Отклонённая фильтром сцена не роняет съёмку молча: остальные ролики сохранены, решает владелец (#64)
+        script["moderated"] = moderated
+        raise SceneModerated(moderated)
     _raise_first_error(post, clips)
+    script.pop("moderated", None)
 
     await on_stage("assembly")
     output = episode_path(post)

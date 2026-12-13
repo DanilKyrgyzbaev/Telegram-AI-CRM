@@ -25,7 +25,7 @@ from app.services import ab_variants, fal, final_qc, jobs, keyframes, music, qua
 from app.config import get_settings
 from app.services.broadcasts import format_local, utcnow
 from app.services.channel_posts import (
-    STATUS_LABELS, allow_despite_qc, choose_variant, restart_episode_script, start_generation, start_shooting,
+    STATUS_LABELS, allow_despite_qc, choose_variant, drop_scene, restart_episode_script, start_generation, start_shooting,
     start_variants, step_cost, step_message, storyboard,
 )
 from app.services.series_video import VIDEO_PRICE_SEC, delete_episode_files, episode_path, frame_path, variant_path
@@ -310,6 +310,12 @@ class StudioView(BaseView):
             if not await restart_episode_script(session, post, request):
                 return _url("episode", post.id, err="Эту серию сейчас нельзя переписать")
             return _url("episode", post.id, msg="Агенты переписывают сценарий — 1–3 минуты")
+        if action == "drop_scene":
+            if reason := await drop_scene(session, post, int(str(form.get("scene") or 0))):
+                return _url("episode", post.id, err=f"Нельзя: {reason}")
+            claimed, kind = await start_shooting(session, post.id)
+            message = step_message(claimed, kind, await step_cost(session, claimed, kind)) if claimed else "Сцена убрана"
+            return _url("episode", post.id, msg=message)
         if action == "ab_make":
             if reason := await start_variants(session, post):
                 return _url("episode", post.id, err=f"Нельзя: {reason}")
