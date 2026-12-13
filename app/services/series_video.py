@@ -74,7 +74,8 @@ def _logo_jpeg() -> bytes:
 # Планы режиссёра словами для модели. На крупном плане и детали вещь не видна — её там не сверяем с товаром
 SHOT_PROMPTS = {
     "wide": "wide shot, full bodies and the surroundings visible",
-    "medium": "medium full shot, whole figures visible from head to shoes",
+    # Средний план — по середину бедра: «люди в полный рост» в каждой сцене делали серию похожей на слайд-шоу
+    "medium": "medium shot framed from mid-thigh up, faces and expressions clearly readable",
     "close_up": "close-up on the face and shoulders",
     "over_shoulder": "over-the-shoulder shot",
     "insert": "insert detail shot",
@@ -205,6 +206,8 @@ class _Shoot:
         people = ", ".join(self.cast[c].name for c in scene["characters"] if c in self.cast) or "никого"
         brand = (f"; задуман логотип Moodelle ({scene['brand']}) — наш логотип там не брак"
                  if scene.get("brand") else "")
+        if scene.get("props"):
+            brand += f"; предметы в руках: {scene['props']}"
         return (f"план {scene.get('shot', 'medium')}; {scene.get('location') or scene.get('place', '')}; "
                 f"{scene.get('action', '')}; в кадре: {people}{brand}")
 
@@ -242,7 +245,9 @@ def _frame_key(shoot: _Shoot, scene: dict[str, Any], first: str) -> str:
                         shoot.script.get("outfit"), shoot.wears(scene), shoot.script.get("look"), shoot.others(scene),
                         shoot.avoid(), _prompts(scene).get("keyframe"), first,
                         # Бренд — только если есть: отпечатки прежних сцен без бренда не меняются
-                        *([scene["brand"]] if scene.get("brand") else []))
+                        *([scene["brand"]] if scene.get("brand") else []),
+                        # Предметы в руках — только если режиссёр их задал (#62): прежние кадры целы
+                        *([scene["props"]] if scene.get("props") else []))
 
 
 def _clip_key(shoot: _Shoot, scene: dict[str, Any], frame_key: str) -> str:
@@ -284,6 +289,8 @@ def _frame_prompt(shoot: _Shoot, scene: dict[str, Any], refs: list[str], fix: st
         lines.append(f"{cast[slug].name} wears: {costume}.")
     if scene.get("brand"):
         lines.append(f"Brand placement: {scene['brand']}. The logo must match the logo image exactly.")
+    if scene.get("props"):
+        lines.append(f"Props in hands at the start of the shot: {scene['props']}.")
     if refs:
         lines.append("Reference images: " + "; ".join(refs) + ".")
     if avoid := shoot.avoid():
@@ -378,6 +385,10 @@ async def _generate_clip(shoot: _Shoot, path: Path, n: int, scene: dict[str, Any
     extra = f" Important: {fix}" if fix else ""
     if scene.get("brand"):
         extra = f" {BRAND_VIDEO}{extra}"
+    if scene.get("props"):
+        # Видеомодель теряет мелкие предметы — говорим, что у кого остаётся в руках весь кадр (#62)
+        extra = (f" Props: {scene['props']}. Props never vanish or appear from nowhere; hands keep holding them "
+                 f"unless the action says otherwise.{extra}")
     engineered = _prompts(scene)
     action = engineered.get("motion") or f"{scene.get('action', '')}{camera}"
     sound = engineered.get("sfx") or scene.get("sound", "")

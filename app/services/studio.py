@@ -66,7 +66,7 @@ BIBLE_PROMPT_LIMIT = 6000
 
 # Какие поля сценария можно править руками (владелец в боте, позже — в админке)
 SCENE_FIELDS = ("recipe", "line", "speaker", "characters", "action", "place", "location", "shot", "camera", "lighting",
-                "sound", "duration", "brand")
+                "sound", "duration", "brand", "props")
 EPISODE_FIELDS = ("title", "logline", "caption", "outfit", "wearer", "summary", "look", "costumes", "avoid",
                   "quality", "subtitles")
 # В этих статусах сценарий ещё можно менять: после правки серию надо снять заново (снятые сцены не пропадут)
