@@ -345,6 +345,8 @@ class _Brief:
     track_ids: set[int] = field(default_factory=set)
     ad: bool = False  # рекламный ролик товара, а не серия
     mode: quality.QualityMode = field(default_factory=lambda: quality.get(None))  # режим качества (#33)
+    # Листы персонажей и образец вещи (#59, #60): с ними считается смета, поэтому они в сценарии до её подгонки
+    refs: dict[str, Any] = field(default_factory=dict)
 
 
 def _dump(data: Any) -> str:
@@ -619,6 +621,8 @@ async def _one_round(session: AsyncSession, brief: _Brief, story: dict[str, Any]
     if art is None or notes.get("art"):
         art = await _art_director(brief.style, story, cast, brief.product, notes.get("art", "")) or art
     script = _merge(brief, story, art, await _director(brief, story, cast, art, notes.get("direction", "")))
+    # Без отметки об образцах смета не видит их цену, и серия выходила дороже бюджета режима
+    script["refs"] = copy.deepcopy(brief.refs)
     issues = studio.normalize(script, {a.slug for a in cast})
     if not brief.ad:
         # Продакт-плейсмент Moodelle — после режиссёра: бренд не ставится в крупные планы
@@ -659,7 +663,9 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
     brief = _Brief(context=context, style=await studio.get_style(session),
                    product=f"«{post.product.name}» ({post.product.category})",
                    library=music.library_text(tracks), track_ids={t.id for t in tracks}, ad=ad,
-                   mode=quality.get(post.quality))
+                   mode=quality.get(post.quality),
+                   # Счётчики перерисовок владельца переживают переписывание сценария
+                   refs={**((current or {}).get("refs") or {}), "product": post.product.id})
     writer = _ad_writer if ad else _showrunner
     notes: dict[str, str] = {}
     if current and (critic := current.get("critic")):
@@ -683,8 +689,6 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
         if not ad:
             # Название сериала — в сценарии: титр и подпись не изменятся, если потом начнётся новый сериал
             script["series"] = (await current_series(session)).title
-        # Листы персонажей и образец вещи (#59, #60): счётчики перерисовок владельца переживают переписывание
-        script["refs"] = {**((current or {}).get("refs") or {}), "product": post.product.id}
         if ad:
             script["product_facts"] = facts
             # Товарные кадры — из «чистого» фото карточки WB (без надписей), если AI его нашёл для сайта (#32)

@@ -169,6 +169,28 @@ async def _send_post(bot: Bot, chat_id: int | str, post: ChannelPost) -> TgMessa
     )
 
 
+MESSAGE_LIMIT = 3800  # с запасом до 4096 символов Telegram
+
+
+def split_message(text: str, limit: int = MESSAGE_LIMIT) -> list[str]:
+    """Режет длинный текст на сообщения по границам строк (строку длиннее limit — по limit символов)."""
+    parts, current = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if current:
+                parts.append(current)
+                current = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            parts.append(current)
+            candidate = line
+        current = candidate
+    parts.append(current)
+    return [p for p in parts if p.strip()] or [""]
+
+
 async def _notify_admins(bot: Bot, text: str, reply_markup: InlineKeyboardMarkup | None = None) -> None:
     for chat_id in get_settings().admin_ids:
         try:
@@ -244,7 +266,12 @@ async def send_script_to_admins(bot: Bot, session: AsyncSession, post: ChannelPo
     text = html.escape(await studio.script_text(session, post), quote=False)
     hint = (f"\n\nЧтобы поправить, напишите мне, например: «в серии #{post.id} сцена 2 — реплика короче» "
             "или «перепиши с учётом советов продюсера»")
-    await _notify_admins(bot, text[:3800] + hint, keyboard)
+    # Серия на 20 сцен не влезает в одно сообщение Telegram (4096 символов): раньше конец со сметой и замечаниями
+    # обрезался. Теперь — несколько сообщений, кнопки под последним
+    *head, last = split_message(text + hint)
+    for part in head:
+        await _notify_admins(bot, part)
+    await _notify_admins(bot, last, keyboard)
 
 
 async def run_script_job(bot: Bot, job: StudioJob, stage: Callable[[str], Awaitable[None]]) -> None:
@@ -327,6 +354,27 @@ async def run_frames_job(bot: Bot, job: StudioJob, stage: Callable[[str], Awaita
         await send_storyboard_to_admins(bot, session, post)
 
 
+ALBUM_LIMIT = 10  # больше фото в одном альбоме Telegram не принимает
+
+
+def albums(media: list) -> list[list]:
+    """Фото по альбомам Telegram. Альбом из одного фото Telegram не принимает — его присоединяем к прошлому."""
+    groups = [media[i:i + ALBUM_LIMIT] for i in range(0, len(media), ALBUM_LIMIT)]
+    if len(groups) > 1 and len(groups[-1]) == 1:
+        # 11 фото → 9 + 2, а не 10 + 1
+        groups[-1].insert(0, groups[-2].pop())
+    return groups
+
+
+async def _send_photos(bot: Bot, chat_id: int, media: list[InputMediaPhoto]) -> None:
+    """Фото альбомами по 10 (серия на 18 сцен — несколько альбомов); одно фото — обычным сообщением."""
+    for album in albums(media):
+        if len(album) == 1:
+            await bot.send_photo(chat_id, album[0].media, caption=album[0].caption)
+        else:
+            await bot.send_media_group(chat_id, album)
+
+
 def _reference_media(post: ChannelPost, script: dict, cast: dict) -> list[InputMediaPhoto]:
     """Листы персонажей и образец вещи для альбома в Telegram (до 10 штук) с замечаниями QC."""
     if not references.enabled(script):
@@ -376,11 +424,9 @@ async def send_storyboard_to_admins(bot: Bot, session: AsyncSession, post: Chann
     sheets = _reference_media(post, script, await studio.cast_members(session, script))
     for chat_id in get_settings().admin_ids:
         try:
-            if sheets:
-                # Сначала образцы (#59, #60): по ним нарисованы кадры — так видно, откуда взялись лица и одежда
-                await bot.send_media_group(chat_id, sheets)
-            if media:
-                await bot.send_media_group(chat_id, media)
+            # Сначала образцы (#59, #60): по ним нарисованы кадры — так видно, откуда взялись лица и одежда
+            await _send_photos(bot, chat_id, sheets)
+            await _send_photos(bot, chat_id, media)
             await bot.send_message(chat_id, text, parse_mode="HTML",
                                    reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
         except TelegramAPIError:
