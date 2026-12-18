@@ -288,6 +288,14 @@ async def start_series(session: AsyncSession, title: str, bible: str, actors: di
     for actor in await active_cast(session):
         if actor.slug not in keep:
             actor.is_active = False
+    for slug, fields in actors.items():
+        actor = await actor_by_slug(session, clean_slug(slug))
+        old = portrait_path(actor.slug) if actor else None
+        if old is not None and fields.get("appearance", "").strip() not in ("", actor.appearance):
+            # Тот же slug, но другой человек: со старым портретом все кадры рисовались бы со старым лицом.
+            # Портрет не удаляем — переносим в архив рядом, новый нарисуется перед съёмкой
+            old.rename(old.with_name(f"{actor.slug}-old-{utcnow():%Y%m%d}.jpg"))
+            actor.portrait_at = None
     await set_series(session, title.strip(), utcnow())
     await set_bible(session, bible.strip())  # сохраняет и всё выше
     if style.strip():

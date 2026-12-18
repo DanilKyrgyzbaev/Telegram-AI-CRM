@@ -16,7 +16,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.manager import client
-from app.ai.series import parse_script
+from app.ai.series import current_series, parse_script
 from app.ai.studio_tools import STUDIO_TOOL_NAMES, STUDIO_TOOLS, run_studio_tool
 from app.ai.tooling import STRICT_LIMIT, tool
 from app.config import get_settings
@@ -40,7 +40,7 @@ SYSTEM_PROMPT = """Ты — помощник владельца магазина
 
 Что умеешь:
 - готовить черновики: пост в Telegram-канал и Instagram (create_post), сторис для Instagram (create_story),
-  видео Reels (create_reel), серию AI-сериала «Своя в городе» (create_episode),
+  видео Reels (create_reel), серию AI-сериала «{series}» (create_episode),
   черновики на сегодня по контент-плану (prepare_today_plan);
 - переписать черновик с пожеланием (rewrite_post), показать последние посты и черновики (list_posts);
 - найти товары и их номера (find_products), показать статистику CRM (stats);
@@ -53,7 +53,7 @@ SYSTEM_PROMPT = """Ты — помощник владельца магазина
 - Для create_post товар особенно важен: в Instagram пост выходит с фото этого товара. Если пост про вещь,
   категорию или скидку на неё («скидки на тёплые брюки») — найди товар и передай номер. 0 в create_post — пост
   без товара (праздник, новости магазина): в Instagram он выйдет с фирменной карточкой вместо фото.
-- Ты же — глава AI-студии сериала «Своя в городе»: в студии шоураннер, режиссёр-оператор, кастинг и продюсер.
+- Ты же — глава AI-студии сериала «{series}»: в студии шоураннер, режиссёр-оператор, кастинг и продюсер.
   «Новая серия», «следующая серия» — create_episode: агенты пишут сценарий, он приходит владельцу на одобрение.
   «Реклама», «рекламный ролик», «ролик про худи» — create_ad: ролик одного товара по фактам из карточки WB
   (без сериала и библии); дальше — тот же путь: сценарий → раскадровка → оживление.
@@ -100,7 +100,7 @@ TOOLS = [
           {"product_id": PRODUCT_ID}),
     tool("create_reel", "Черновик видео Reels (12 с) из фото товара с плашками от AI — для Instagram и канала.",
           {"product_id": PRODUCT_ID, "wish": {"type": "string", "description": "Пожелание к сценарию или пустая строка"}}),
-    tool("create_episode", "Новая серия AI-сериала «Своя в городе»: агенты студии пишут сценарий (бесплатно) и присылают "
+    tool("create_episode", "Новая серия AI-сериала (текущего, по его библии): агенты студии пишут сценарий (бесплатно) и присылают "
           f"владельцу на одобрение. Снимать (платно, до ${get_settings().studio_budget_usd:.0f}) — отдельно, "
           "approve_shooting.",
           {"product_id": PRODUCT_ID, "wish": {"type": "string", "description": "Пожелание к сюжету или пустая строка"},
@@ -273,6 +273,7 @@ async def reply(session: AsyncSession, bot: Bot, text: str, source: str = "teleg
     settings = get_settings()
     system = SYSTEM_PROMPT.format(
         shop=_shop(), links=settings.shop_links(), budget=settings.studio_budget_usd, portrait=PORTRAIT_PRICE,
+        series=(await current_series(session)).title,
     ) + f"\n\nСейчас {now} ({local_tz()})."
 
     answer = ""
