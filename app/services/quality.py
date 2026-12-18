@@ -29,6 +29,19 @@ class QualityMode:
     face_blocking: bool  # лицо не похоже на портрет — брак (перерисовать), а не замечание
     clip_retakes: bool  # переснимать бракованный ролик, если хватает запаса
     check_clips: bool  # QC смотрит готовые ролики (Claude по трём кадрам)
+    # Серия не короче (с): без этого агенты экономят и пишут ролик на минуту вместо серии на две (серия #43 — 78 с)
+    min_seconds: int = 0
+
+    @property
+    def length_rule(self) -> str:
+        """Требование к длине для сценариста и режиссёра; пусто — короче можно."""
+        if not self.min_seconds:
+            return ""
+        scenes = -(-self.min_seconds // 7)  # сцены в среднем по 7 с
+        return (f"Режим «{self.title}»: это полноценная серия, а не короткий ролик — общая длина НЕ МЕНЬШЕ "
+                f"{self.min_seconds} с (до {self.max_seconds} с): {scenes}–{self.max_scenes} сцен, сцены в основном "
+                "по 6–8 с (4 с — только быстрая реакция или ответная реплика). Не экономь на длине: бюджет "
+                "режима рассчитан на две минуты.")
 
     @property
     def shoot_budget(self) -> float:
@@ -60,7 +73,8 @@ LONG = QualityMode(id="long", title="Длинный", emoji="📺", budget=15.0,
 # Серия сериала на 2–2,5 минуты: видео ~$18–22 (120–150 с × $0.15) + кадры ~$3, запас $4 на брак.
 # Сцен до 20: при 6–8 с на сцену это и есть две минуты живого действия
 SERIES = QualityMode(id="series", title="Сериал", emoji="🍿", budget=28.0, reserve=4.0, max_seconds=150,
-                     max_scenes=20, frame_attempts=2, face_blocking=False, clip_retakes=True, check_clips=True)
+                     max_scenes=20, frame_attempts=2, face_blocking=False, clip_retakes=True, check_clips=True,
+                     min_seconds=120)
 IDS = ("fast", "standard", "cinematic", "long", "series")
 # Как владелец называет режим словами (команды бота, AI-помощник)
 ALIASES = {"быстр": "fast", "fast": "fast", "дешев": "fast", "стандарт": "standard", "обычн": "standard",

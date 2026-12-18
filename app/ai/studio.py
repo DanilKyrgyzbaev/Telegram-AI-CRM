@@ -410,9 +410,10 @@ async def _showrunner(context: str, previous: dict[str, Any] | None, request: st
                   "Перепиши сценарий с учётом этого; удачное сохрани."
     shop = f" {settings.shop_name}" if settings.shop_name else ""
     mode = mode or quality.get(None)
-    return await _ask("showrunner", SHOWRUNNER_PROMPT.format(shop=shop, seconds=mode.max_seconds,
-                                                             max_scenes=mode.max_scenes),
-                      prompt, STORY_SCHEMA)
+    system = SHOWRUNNER_PROMPT.format(shop=shop, seconds=mode.max_seconds, max_scenes=mode.max_scenes)
+    if mode.length_rule:
+        system += "\n" + mode.length_rule
+    return await _ask("showrunner", system, prompt, STORY_SCHEMA)
 
 
 async def _ad_writer(context: str, previous: dict[str, Any] | None, request: str,
@@ -552,6 +553,8 @@ async def _director(brief: _Brief, story: dict[str, Any], cast: list[StudioActor
     system = DIRECTOR_PROMPT.format(budget=f"{brief.mode.shoot_budget:.2f}", seconds=brief.mode.max_seconds,
                                     frame_price=f"{quality.frame_price(brief.mode):.2f}",
                                     recipes=shot_recipes.catalog_text(story.get("format", "series")))
+    if brief.mode.length_rule:
+        system += "\n" + brief.mode.length_rule
     # Серия на 20 сцен — длинный ответ: 4096 токенов не хватает
     return await _ask("director", system, prompt, DIRECTION_SCHEMA, max_tokens=8192)
 
@@ -589,7 +592,8 @@ def _merge(brief: _Brief, story: dict[str, Any], art: dict[str, Any] | None,
 
 def _limits(mode: quality.QualityMode) -> str:
     durations = ", ".join(map(str, DURATIONS))
-    return (f"Рамки режима «{mode.title}»: не больше {mode.max_scenes} сцен, до {mode.max_seconds} секунд, "
+    least = f"не короче {mode.min_seconds} и " if mode.min_seconds else ""
+    return (f"Рамки режима «{mode.title}»: не больше {mode.max_scenes} сцен, {least}до {mode.max_seconds} секунд, "
             f"бюджет ${mode.budget:.0f} (секунда видео ${VIDEO_PRICE_SEC:.2f}, кадр ~${quality.frame_price(mode):.2f}). "
             f"Длительность сцены — только {durations} с (другую видеомодель не снимет): советуя удлинить сцену, "
             "скажи, какую укоротить, чтобы уложиться в секунды и бюджет.")

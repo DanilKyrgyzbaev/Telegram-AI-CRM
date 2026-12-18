@@ -440,6 +440,9 @@ def budget_issues(script: dict[str, Any], missing: int = 0) -> list[str]:
                       "меньше сцен или короче реплики (или режим дороже)")
     if total_seconds(script) > mode.max_seconds:
         issues.append(f"ролик {total_seconds(script)} с — длиннее {mode.max_seconds} с (режим «{mode.title}»)")
+    if total_seconds(script) < mode.min_seconds:
+        issues.append(f"серия {total_seconds(script)} с — короче {mode.min_seconds} с (режим «{mode.title}»): "
+                      "нужно больше сцен или сцены длиннее")
     return issues
 
 
