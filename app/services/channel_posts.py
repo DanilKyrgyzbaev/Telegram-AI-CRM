@@ -27,6 +27,7 @@ from app.instagram import api as instagram
 from app.models import ChannelPost, StudioJob
 from app.services.broadcasts import format_local, utcnow
 from app.services.reel_video import ReelError, parse_reel, reel_video
+from app.services import ai_health
 from app.services import ab_variants, fal, final_qc, jobs, references, keyframes, music, quality, studio, wb_keyframes
 from app.services.series_video import (
     PORTRAIT_PRICE, EpisodeError, add_spend, delete_episode_files, delete_parts, draw_keyframes, episode_path,
@@ -636,7 +637,15 @@ async def generate(bot: Bot, post_id: int, autopublish: bool = False, request: s
         post = await session.get(ChannelPost, post_id)
         if post is None:
             return
-        text = await write_post(session, post)
+        try:
+            text = await write_post(session, post)
+        except ai_health.AIKeyError as e:
+            post.status = "draft"
+            await session.commit()
+            # Подробное предупреждение приходит раз в сутки, в остальные разы — коротко про этот пост
+            if not await ai_health.report(bot, e.problem):
+                await _notify_admins(bot, f"⚠️ Пост #{post_id} не написан: {e.problem.text}.")
+            return
         if text is None:
             post.status = "draft"
             await session.commit()
@@ -656,6 +665,8 @@ async def generate(bot: Bot, post_id: int, autopublish: bool = False, request: s
             post.status = "draft"
         await session.commit()
 
+    # AI ответил по-настоящему — если владелец ждал починки ключа или баланса, скажем, что всё работает
+    await ai_health.resolved(bot)
     if post.status == "scheduled" and post.scheduled_at > utcnow():
         await _notify_admins(bot, f"🕒 {describe(post).capitalize()} готов и выйдет {format_local(post.scheduled_at)}.")
     elif post.status == "draft":
