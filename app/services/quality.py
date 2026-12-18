@@ -1,4 +1,5 @@
-"""Режимы качества AI-студии (#33): быстрый, стандартный, кинематографичный и длинный (до минуты) ролик.
+"""Режимы качества AI-студии (#33): быстрый, стандартный, кинематографичный, длинный (до минуты) ролик
+и полноценная серия сериала (2–2,5 минуты).
 
 Режим задаёт всё, что влияет на цену и строгость: бюджет вместе с перерисовками и пересъёмками, длину и число сцен,
 сколько раз QC может перерисовать кадр, считать ли несходство лица с портретом браком, пересъёмку бракованных
@@ -56,11 +57,16 @@ CINEMATIC = QualityMode(id="cinematic", title="Кино", emoji="🎬", budget=1
 # Запас $3: в серии #24 запаса $0.5 не хватило — замечания QC к кадрам и роликам остались неисправленными (#65)
 LONG = QualityMode(id="long", title="Длинный", emoji="📺", budget=15.0, reserve=3.0, max_seconds=60, max_scenes=10,
                    frame_attempts=3, face_blocking=False, clip_retakes=True, check_clips=True)
-IDS = ("fast", "standard", "cinematic", "long")
+# Серия сериала на 2–2,5 минуты: видео ~$18–22 (120–150 с × $0.15) + кадры ~$3, запас $4 на брак.
+# Сцен до 20: при 6–8 с на сцену это и есть две минуты живого действия
+SERIES = QualityMode(id="series", title="Сериал", emoji="🍿", budget=28.0, reserve=4.0, max_seconds=150,
+                     max_scenes=20, frame_attempts=2, face_blocking=False, clip_retakes=True, check_clips=True)
+IDS = ("fast", "standard", "cinematic", "long", "series")
 # Как владелец называет режим словами (команды бота, AI-помощник)
 ALIASES = {"быстр": "fast", "fast": "fast", "дешев": "fast", "стандарт": "standard", "обычн": "standard",
            "standard": "standard", "кино": "cinematic", "кинемат": "cinematic", "cinematic": "cinematic",
-           "дорог": "cinematic", "качеств": "cinematic", "длин": "long", "long": "long", "минут": "long"}
+           "дорог": "cinematic", "качеств": "cinematic", "длин": "long", "long": "long", "минут": "long",
+           "сериал": "series", "series": "series", "полн": "series"}
 
 # Цена кадра на fal.ai, $ — по модели картинок (неизвестная модель — по самой дорогой)
 FRAME_PRICES = {"fal-ai/nano-banana-pro": 0.15, "fal-ai/nano-banana-2": 0.08, "google/nano-banana-2.1": 0.08}
@@ -69,7 +75,7 @@ DEFAULT_FRAME_PRICE = 0.15
 
 def get(mode_id: str | None) -> QualityMode:
     """Режим по id; неизвестный — стандартный."""
-    return {"fast": FAST, "cinematic": CINEMATIC, "long": LONG}.get(mode_id or DEFAULT) or _standard()
+    return {"fast": FAST, "cinematic": CINEMATIC, "long": LONG, "series": SERIES}.get(mode_id or DEFAULT) or _standard()
 
 
 def of(script: dict) -> QualityMode:

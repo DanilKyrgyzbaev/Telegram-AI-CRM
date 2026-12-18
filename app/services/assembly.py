@@ -16,7 +16,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 
-from app.ai.series import SERIES_TITLE
+from app.ai.series import series_title
 from app.services import shot_recipes
 from app.services.reel_video import HEIGHT, WIDTH, _wrap
 from app.services.story_image import _font
@@ -61,7 +61,7 @@ def plan(script: dict[str, Any]) -> list[Segment]:
             plate = str(script.get("offer") or "").strip()
         title = None
         if i == 0 and script.get("number") and script.get("format", "series") == "series":
-            title = (f"«{SERIES_TITLE}» · серия {script['number']}", str(script.get("title") or ""))
+            title = (f"«{series_title(script)}» · серия {script['number']}", str(script.get("title") or ""))
         hook = str(script.get("hook") or "").strip()[:60] if i == 0 else ""
         segments.append(Segment(n=i + 1, subtitle=(scene.get("line") or "").strip() if subtitles else "",
                                 plate=plate[:60], title=None if hook else title, hook=hook, fade_in=i > 0,
