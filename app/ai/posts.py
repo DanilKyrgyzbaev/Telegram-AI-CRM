@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.manager import client
 from app.config import get_settings
 from app.models import ChannelPost, Product
+from app.services.ai_health import AIKeyError, key_problem
 from app.services.broadcasts import utcnow
 from app.services.promo import format_expires
 from app.services.qr import bot_username
@@ -134,7 +135,10 @@ async def _ask(post: ChannelPost, system: str, task: str) -> str | None:
             system=system,
             messages=[{"role": "user", "content": task}],
         )
-    except anthropic.APIError:
+    except anthropic.APIError as e:
+        # Ключ или баланс чинит только владелец — пусть узнает об этом прямо, а не «AI не смог»
+        if problem := key_problem(e):
+            raise AIKeyError(problem) from e
         logger.exception("Claude API error while writing channel post %s", post.id)
         return None
     text = "".join(b.text for b in response.content if b.type == "text").strip()

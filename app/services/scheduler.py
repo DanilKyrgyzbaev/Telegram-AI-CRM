@@ -8,6 +8,7 @@ from app.config import get_settings
 from app.db import SessionLocal
 from app.instagram.api import refresh_token_if_needed
 from app.models import Broadcast, ChannelPost
+from app.services import ai_health
 from app.services.broadcasts import STALE_AFTER, run_and_report, utcnow
 from app.services.channel_posts import publish_and_report
 from app.services.content_plan import run_if_due as run_content_plan_if_due
@@ -28,6 +29,8 @@ async def run_scheduler(bot: Bot) -> None:
             await run_content_plan_if_due(bot)
             # Сама проверяет, пора ли (раз в неделю): токен Instagram живёт 60 дней
             await refresh_token_if_needed()
+            # Раз в час: жив ли ключ Claude (бесплатно). Без него молча ломается весь AI
+            await ai_health.check_if_due(bot)
         except Exception:
             logger.exception("Scheduler iteration failed")
         await asyncio.sleep(CHECK_INTERVAL)
