@@ -20,7 +20,7 @@ from PIL import Image
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.ai.series import LINE_LIMIT, SERIES_TITLE, episode_caption, parse_script
+from app.ai.series import LINE_LIMIT, SERIES_TITLE, episode_caption, parse_script, set_series
 from app.config import get_settings
 from app.models import AppSetting, ChannelPost, StudioActor, StudioTrack
 from app.services import fal, music, quality, references, shot_recipes, storyboard, wb_keyframes
@@ -61,8 +61,10 @@ DEFAULT_STYLE = """Реализм, как кадры современного к
 Do: чистая композиция, вещь видна целиком хотя бы в одном кадре, лица героев как на портретах.
 Don't: текст, надписи и логотипы в кадре, водяные знаки, чужие бренды, глянцевая «рекламная» картинка,
 мультяшность, лишние люди на переднем плане, искажённые руки и лица."""
-# Библия растёт с каждой опубликованной серией; сценаристу хватает последних строк
-BIBLE_PROMPT_LIMIT = 6000
+# Библия растёт с каждой опубликованной серией. В начале может лежать план сезона на 10 серий (~12 тыс. символов) —
+# он нужен сценаристу целиком, поэтому начало библии берётся большим куском (BIBLE_HEAD)
+BIBLE_PROMPT_LIMIT = 20000
+BIBLE_HEAD = 14000
 
 # Какие поля сценария можно править руками (владелец в боте, позже — в админке)
 SCENE_FIELDS = ("recipe", "line", "speaker", "characters", "action", "place", "location", "shot", "camera", "lighting",
@@ -270,9 +272,27 @@ async def set_style(session: AsyncSession, text: str) -> None:
 def bible_for_prompt(bible: str) -> str:
     if len(bible) <= BIBLE_PROMPT_LIMIT:
         return bible
-    # Начало (суть сериала) и последние события важнее середины
-    head = bible[:1500]
+    # Начало (суть сериала и план сезона) и последние события важнее середины
+    head = bible[:BIBLE_HEAD]
     return head + "\n…\n" + bible[-(BIBLE_PROMPT_LIMIT - len(head)):]
+
+
+async def start_series(session: AsyncSession, title: str, bible: str, actors: dict[str, dict[str, str]],
+                       style: str = "") -> list[str]:
+    """Новый сериал: своё название, библия (с планом сезона) и актёры. Нумерация серий и «прошлые серии» для
+    сценариста начинаются заново; актёры прошлого сериала убираются из списка (их портреты и серии остаются).
+    Бесплатно: портреты новых героев нарисуются перед первой съёмкой. Возвращает ответы по каждому актёру."""
+    if not title.strip() or not bible.strip() or not actors:
+        raise ValueError("нужны название, библия и хотя бы один актёр")
+    keep = {clean_slug(slug) for slug in actors}
+    for actor in await active_cast(session):
+        if actor.slug not in keep:
+            actor.is_active = False
+    await set_series(session, title.strip(), utcnow())
+    await set_bible(session, bible.strip())  # сохраняет и всё выше
+    if style.strip():
+        await set_style(session, style.strip())
+    return [(await upsert_actor(session, slug, fields))[1] for slug, fields in actors.items()]
 
 
 async def on_published(session: AsyncSession, post: ChannelPost) -> None:

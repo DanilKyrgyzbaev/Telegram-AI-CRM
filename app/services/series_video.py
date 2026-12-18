@@ -81,6 +81,9 @@ SHOT_PROMPTS = {
     "insert": "insert detail shot",
 }
 UNCHECKED_SHOTS = ("close_up", "insert")
+# Сколько кадров рисуется и роликов снимается одновременно: в серии до 20 сцен, а скачанные файлы и проверка QC
+# держат память — на сервере с 1 ГБ всё разом не поместится
+CLIPS_AT_ONCE = 4
 
 
 @dataclass
@@ -595,6 +598,16 @@ async def _add_music(script: dict[str, Any], video: Path) -> None:
     mixed.replace(video)
 
 
+def _offer(script: dict[str, Any]) -> str:
+    """Надпись над карточкой товара в конце ролика. В серии сериала — без рекламы: «Вещи из серии — сайт»."""
+    if offer := str(script.get("offer") or "").strip():
+        return offer[:60]
+    domain = get_settings().domain
+    if script.get("format", "series") == "series" and domain:
+        return f"Вещи из серии — {domain}"
+    return ""
+
+
 async def _assemble(post: ChannelPost, script: dict[str, Any], folder: Path, clips: list[Path], output: Path,
                     photo: bytes) -> None:
     """Монтаж готовых роликов сцен в один ролик: текст поверх и стыки (assembly), карточка, музыка.
@@ -602,7 +615,7 @@ async def _assemble(post: ChannelPost, script: dict[str, Any], folder: Path, cli
     product = post.product
     async with _render_lock:
         _end_card(photo, product.name, product.price, product.wb_article,
-                  offer=str(script.get("offer") or "")[:60]).save(folder / "end.jpg", quality=92)
+                  offer=_offer(script)).save(folder / "end.jpg", quality=92)
         partial = output.with_name(f"{output.name}.{os.getpid()}.part")
         # Монтаж: субтитры, титр, плашки и мягкие стыки ставит код (assembly), длина сцен — по самим роликам
         durations = [await music.media_duration(p) for p in clips]
@@ -749,9 +762,13 @@ async def draw_keyframes(post: ChannelPost, script: dict[str, Any], cast: dict[s
             raise
         raise EpisodeError(_friendly(e)) from e
     # return_exceptions: остальные кадры дорисуются и сохранятся, даже если один упал, — повтор не заплатит за них
-    rest = await asyncio.gather(*(
-        _frame(shoot, paths[i], i + 1, s, first, notes.get(keys[i], "")) for i, s in enumerate(scenes) if i
-    ), return_exceptions=True)
+    slots = asyncio.Semaphore(CLIPS_AT_ONCE)
+
+    async def one_frame(i: int, scene: dict[str, Any]) -> None:
+        async with slots:
+            await _frame(shoot, paths[i], i + 1, scene, first, notes.get(keys[i], ""))
+
+    rest = await asyncio.gather(*(one_frame(i, s) for i, s in enumerate(scenes) if i), return_exceptions=True)
     _raise_first_error(post, rest)
     _trim_report(script, shoot)
     return paths
@@ -775,8 +792,15 @@ async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[s
     clip_paths = [folder / f"clip-{_clip_key(shoot, s, k)}.mp4" for s, k in zip(scenes, keys)]
     frames = [p.read_bytes() for p in frame_paths]
     await on_stage("clips")
+    slots = asyncio.Semaphore(CLIPS_AT_ONCE)
+
+    async def one_clip(path: Path, n: int, scene: dict[str, Any], frame: bytes) -> None:
+        # Ролик уже лежит в папке серии — байты в памяти не держим
+        async with slots:
+            await _clip(shoot, path, n, scene, frame)
+
     clips = await asyncio.gather(
-        *(_clip(shoot, p, i + 1, s, f) for i, (p, s, f) in enumerate(zip(clip_paths, scenes, frames))),
+        *(one_clip(p, i + 1, s, f) for i, (p, s, f) in enumerate(zip(clip_paths, scenes, frames))),
         return_exceptions=True,
     )
     moderated = [i + 1 for i, r in enumerate(clips) if isinstance(r, fal.FalError) and r.moderated]

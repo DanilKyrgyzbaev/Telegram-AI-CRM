@@ -23,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.manager import client
-from app.ai.series import LINE_LIMIT, SERIES_TITLE, episode_number, parse_script, previous_episodes
+from app.ai.series import LINE_LIMIT, current_series, episode_number, parse_script, previous_episodes
 from app.config import get_settings
 from app.models import ChannelPost, StudioActor
 from app.services import music, quality, shot_recipes, studio
@@ -41,7 +41,7 @@ FILTER_RULES = """- Фильтры видеомодели отклоняют ф�
   пролитых напитков на людей, объятий и поцелуев. Драма — в репликах, взглядах и ситуациях, а не в действиях.
 - Без насилия, алкоголя, курения, интимных сцен, чужих брендов и реальных людей."""
 
-SHOWRUNNER_PROMPT = f"""Ты — шоураннер и сценарист короткого сериала «{SERIES_TITLE}» для Reels магазина одежды{{shop}}.
+SHOWRUNNER_PROMPT = f"""Ты — шоураннер и сценарист короткого сериала для Reels магазина одежды{{shop}} (название и суть — в библии).
 Серия — {MIN_SCENES}–{{max_scenes}} сцен, всего до {{seconds}} секунд (жёсткий предел съёмки: даже если владелец просит
 длиннее — уложи лучшую историю в эти рамки, лишние сцены код всё равно обрежет). Сериал смотрят ради героев и сюжета,
 а наша вещь живёт в кадре.
@@ -50,6 +50,9 @@ SHOWRUNNER_PROMPT = f"""Ты — шоураннер и сценарист кор
 - Первая сцена цепляет за 2 секунды (неожиданная реплика или ситуация), последняя — крючок или обрыв, чтобы ждали
   следующую серию. Середина — развитие.
 - Сюжет продолжает библию сериала и прошлые серии: развивай линии, не повторяй ситуации.
+- Если в библии есть план сезона по сериям — пиши серию с этим номером строго по её плану: события, крючок
+  в начале, обрыв в конце и вещь в кадре. Реплики, детали и юмор придумывай сам. План — в рамках правил ниже:
+  что фильтры запрещают (объятия, поцелуи, падения), передай взглядами и репликами.
 - В каждой сцене ровно одна реплика по-русски, до {LINE_LIMIT} символов. Чем короче, тем живее:
   реплика до 35 символов звучит 4 секунды — так серия дешевле и динамичнее.
 - Говорят и появляются только актёры из списка (по slug). Если сюжету нужен новый второстепенный герой
@@ -163,7 +166,7 @@ CASTING_SCHEMA = {
 }
 
 GARMENT = "the garment from the product photos"
-ART_PROMPT = f"""Ты — арт-директор реалистичного сериала «{SERIES_TITLE}». По стилю сериала и сценарию серии зафиксируй
+ART_PROMPT = f"""Ты — арт-директор реалистичного сериала. По стилю сериала и сценарию серии зафиксируй
 визуал серии, чтобы он не менялся от кадра к кадру:
 - look — образ серии по-английски, 1–2 фразы: палитра, контраст, настроение света — в рамках стиля сериала.
 - outfit — во что одет герой, который носит нашу вещь (wearer), по-английски. Нашу вещь называй только
@@ -174,7 +177,7 @@ ART_PROMPT = f"""Ты — арт-директор реалистичного с�
 - avoid — 4–8 коротких пунктов по-английски: чего генераторы не должны делать в этой серии — из Don't стиля
   и риски именно этой серии (например, «coat covering the trousers», «readable text on signs»).
 Внешность героев не придумывай — она в описаниях актёров; ты отвечаешь за одежду, цвет, свет и запреты."""
-BRAND_PROMPT = f"""Ты — бренд-менеджер магазина одежды Moodelle. В сериале «{SERIES_TITLE}» вплети бренд в сюжет так,
+BRAND_PROMPT = f"""Ты — бренд-менеджер магазина одежды Moodelle. В сериале вплети бренд в сюжет так,
 как делают продакт-плейсмент в кино: естественно, по ходу действия, без рекламы в репликах.
 Что можно показать (только предметы с логотипом Moodelle):
 - бумажные пакеты Moodelle (cream paper shopping bag with the black Moodelle logo) — в руках у героев или у прохожих;
@@ -273,7 +276,7 @@ DIRECTION_SCHEMA = {
 }
 DIRECTION_FIELDS = ("recipe", "shot", "camera", "lighting", "location", "duration", "props")
 
-PRODUCER_PROMPT = f"""Ты — продюсер сериала «{SERIES_TITLE}». Оцени сценарий серии ДО платной съёмки, строго, как для
+PRODUCER_PROMPT = f"""Ты — продюсер короткого сериала. Оцени сценарий серии ДО платной съёмки, строго, как для
 Reels, где решают первые 2 секунды. Критерии:
 - крючок в первой сцене и обрыв в последней;
 - сюжет продолжает прошлые серии и библию, не повторяет их;
@@ -342,6 +345,8 @@ class _Brief:
     track_ids: set[int] = field(default_factory=set)
     ad: bool = False  # рекламный ролик товара, а не серия
     mode: quality.QualityMode = field(default_factory=lambda: quality.get(None))  # режим качества (#33)
+    # Листы персонажей и образец вещи (#59, #60): с ними считается смета, поэтому они в сценарии до её подгонки
+    refs: dict[str, Any] = field(default_factory=dict)
 
 
 def _dump(data: Any) -> str:
@@ -381,8 +386,9 @@ async def _context(session: AsyncSession, post: ChannelPost, cast: list[StudioAc
     history = "\n".join(f"Серия {s.get('number', '?')} «{s.get('title', '')}»: {s.get('summary', '')}"
                         for s in await previous_episodes(session, post))
     product = post.product
+    series = await current_series(session)
     parts = [
-        f"Пишем серию {number}.",
+        f"Сериал «{series.title}». Пишем серию {number}.",
         f"Библия сериала:\n{studio.bible_for_prompt(await studio.get_bible(session))}",
         f"Актёры (slug — имя: характер):\n{studio.cast_text(cast)}",
         f"Последние серии:\n{history or '— это первая серия: познакомь зрителя с героями.'}",
@@ -495,7 +501,7 @@ async def _art_director(style: str, story: dict[str, Any], cast: list[StudioActo
               f"Актёры:\n{_dump(looks)}")
     if notes:
         prompt += f"\n\nПродюсер просит исправить:\n{notes}"
-    return await _ask("art_director", ART_PROMPT, prompt, ART_SCHEMA, max_tokens=4096)
+    return await _ask("art_director", ART_PROMPT, prompt, ART_SCHEMA, max_tokens=6144)
 
 
 def brand_count(scenes: int) -> int:
@@ -546,7 +552,8 @@ async def _director(brief: _Brief, story: dict[str, Any], cast: list[StudioActor
     system = DIRECTOR_PROMPT.format(budget=f"{brief.mode.shoot_budget:.2f}", seconds=brief.mode.max_seconds,
                                     frame_price=f"{quality.frame_price(brief.mode):.2f}",
                                     recipes=shot_recipes.catalog_text(story.get("format", "series")))
-    return await _ask("director", system, prompt, DIRECTION_SCHEMA, max_tokens=4096)
+    # Серия на 20 сцен — длинный ответ: 4096 токенов не хватает
+    return await _ask("director", system, prompt, DIRECTION_SCHEMA, max_tokens=8192)
 
 
 def _merge(brief: _Brief, story: dict[str, Any], art: dict[str, Any] | None,
@@ -614,6 +621,8 @@ async def _one_round(session: AsyncSession, brief: _Brief, story: dict[str, Any]
     if art is None or notes.get("art"):
         art = await _art_director(brief.style, story, cast, brief.product, notes.get("art", "")) or art
     script = _merge(brief, story, art, await _director(brief, story, cast, art, notes.get("direction", "")))
+    # Без отметки об образцах смета не видит их цену, и серия выходила дороже бюджета режима
+    script["refs"] = copy.deepcopy(brief.refs)
     issues = studio.normalize(script, {a.slug for a in cast})
     if not brief.ad:
         # Продакт-плейсмент Moodelle — после режиссёра: бренд не ставится в крупные планы
@@ -654,7 +663,9 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
     brief = _Brief(context=context, style=await studio.get_style(session),
                    product=f"«{post.product.name}» ({post.product.category})",
                    library=music.library_text(tracks), track_ids={t.id for t in tracks}, ad=ad,
-                   mode=quality.get(post.quality))
+                   mode=quality.get(post.quality),
+                   # Счётчики перерисовок владельца переживают переписывание сценария
+                   refs={**((current or {}).get("refs") or {}), "product": post.product.id})
     writer = _ad_writer if ad else _showrunner
     notes: dict[str, str] = {}
     if current and (critic := current.get("critic")):
@@ -675,8 +686,9 @@ async def make_script(session: AsyncSession, post: ChannelPost, request: str = "
         script, verdict, art = await _one_round(session, brief, story, cast, art, notes, previous)
         previous = verdict
         script["critic"], script["number"] = {**verdict, "rounds": round_no}, number
-        # Листы персонажей и образец вещи (#59, #60): счётчики перерисовок владельца переживают переписывание
-        script["refs"] = {**((current or {}).get("refs") or {}), "product": post.product.id}
+        if not ad:
+            # Название сериала — в сценарии: титр и подпись не изменятся, если потом начнётся новый сериал
+            script["series"] = (await current_series(session)).title
         if ad:
             script["product_facts"] = facts
             # Товарные кадры — из «чистого» фото карточки WB (без надписей), если AI его нашёл для сайта (#32)
