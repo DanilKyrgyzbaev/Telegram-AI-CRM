@@ -397,8 +397,8 @@ def normalize(script: dict[str, Any], known: set[str]) -> list[str]:
         slugs = [c for s in scenes for c in s["characters"]]
         wearer = max(set(slugs), key=slugs.count) if slugs else ""
     script["wearer"] = wearer
-    if wearer and not any(wearer in s["characters"] for s in scenes):
-        issues.append("герой, который носит нашу вещь, не появляется ни в одной сцене")
+    if wearer and not any(storyboard.wears_garment(script, s) for s in scenes):
+        issues.append("герой, который носит нашу вещь, ни в одной сцене не одет в неё")
     # Что требует рецепт (герой, реплика, наша вещь на герое) — код этого не починит, исправит сценарист
     issues += storyboard.check(storyboard.Storyboard.from_script(script), wearer=wearer)
     return issues
@@ -534,6 +534,17 @@ def blocking_issues(script: dict[str, Any], missing: int = 0) -> list[str]:
 async def remarks(session: AsyncSession, post: ChannelPost) -> list[str]:
     script = parse_script(post)
     return blocking_issues(script, len(await missing_portraits(session, script))) if script.get("scenes") else []
+
+
+def keyframes_redraws(frames: int, refs: int, script: dict[str, Any] | None = None) -> float:
+    """Сколько могут добавить перерисовки QC к раскадровке: листы и образец вещи — до references.ATTEMPTS раз,
+    кадры — до frame_attempts раз, но не больше запаса режима на брак. В серии #43 это было +$2.25."""
+    mode = quality.of(script or {})
+    price = quality.frame_price(mode)
+    frames_extra = frames * max(0, mode.frame_attempts - 1) * price
+    if mode.reserve:
+        frames_extra = min(frames_extra, mode.reserve)
+    return refs * max(0, references.ATTEMPTS - 1) * price + frames_extra
 
 
 def keyframes_cost(to_draw: int, missing_portraits: int, script: dict[str, Any] | None = None) -> float:

@@ -60,6 +60,10 @@ SHOWRUNNER_PROMPT = f"""Ты — шоураннер и сценарист кор
   этот slug в сценах. Не больше одного нового героя за серию; без нужды не заводи.
 - wearer — slug героя, который в этой серии носит нашу вещь; он в большинстве сцен. Вещь можно заметить или
   похвалить в диалоге, но без рекламных фраз, цен, названий магазина и маркетплейса.
+- wears_garment — одет ли wearer в нашу вещь в этой сцене. Обычно true. false — только если по сюжету он ещё не
+  переоделся или уже переоделся (например, в деловом костюме до переодевания); тогда own_outfit — во что он одет,
+  по-английски, одинаково во всех таких сценах («grey business suit with a pencil skirt and beige heels»).
+  В остальных сценах own_outfit — пустая строка. Хотя бы в половине сцен с wearer он в нашей вещи.
 - В сцене не больше двух героев, говорящий всегда в кадре.
 {FILTER_RULES}
 - place, action, sound и outfit пиши по-английски: коротко и конкретно, что видно и слышно в кадре.
@@ -82,8 +86,10 @@ BEAT_SCHEMA = {
         "speaker": {"type": "string"},
         "line": {"type": "string"},
         "sound": {"type": "string"},
+        "wears_garment": {"type": "boolean"},
+        "own_outfit": {"type": "string"},
     },
-    "required": ["place", "action", "characters", "speaker", "line", "sound"],
+    "required": ["place", "action", "characters", "speaker", "line", "sound", "wears_garment", "own_outfit"],
     "additionalProperties": False,
 }
 NEW_CHARACTER_SCHEMA = {

@@ -250,15 +250,18 @@ async def _episode_failed(bot: Bot, post: ChannelPost, reason: str) -> None:
 async def send_script_to_admins(bot: Bot, session: AsyncSession, post: ChannelPost) -> None:
     """Сценарий серии на одобрение: съёмка (платная) начнётся только по кнопке «Снимать»."""
     cost = await step_cost(session, post, "frames")
+    # Владелец решает, видя и верхнюю границу: перерисовки QC в серии #43 добавили почти столько же, сколько смета
+    upto = await step_cost(session, post, "frames_max")
+    price = f"~${cost:.2f}" + (f", до ${upto:.2f}" if upto - cost >= 0.01 else "")
     rows = []
     if (parse_script(post).get("critic") or {}).get("issues"):
         rows.append([InlineKeyboardButton(text="🔧 Исправить замечания продюсера", callback_data=f"post:fix:{post.id}")])
     if await studio.remarks(session, post):
         # Продюсер против — съёмка через подтверждение (post:shootask)
-        rows.append([InlineKeyboardButton(text=f"⚠️ Раскадровка, несмотря на замечания (~${cost:.2f})",
+        rows.append([InlineKeyboardButton(text=f"⚠️ Раскадровка, несмотря на замечания ({price})",
                                           callback_data=f"post:shootask:{post.id}")])
     else:
-        rows.append([InlineKeyboardButton(text=f"🖼 Нарисовать раскадровку (~${cost:.2f})",
+        rows.append([InlineKeyboardButton(text=f"🖼 Нарисовать раскадровку ({price})",
                                           callback_data=f"post:shoot:{post.id}")])
     current = quality.of(parse_script(post))
     modes = [InlineKeyboardButton(text=("✅ " if m.id == current.id else "") + m.label,
@@ -801,6 +804,13 @@ async def step_cost(session: AsyncSession, post: ChannelPost, kind: str) -> floa
                    if k not in drawn and wb_keyframes.keyframe_source(scene, script) == "generated"]
         refs = references.to_draw(script, await studio.cast_members(session, script), parts_dir(post))
         return studio.keyframes_cost(len(to_draw) + refs, len(await studio.missing_portraits(session, script)), script)
+    if kind == "frames_max":
+        # Верхняя граница: та же раскадровка плюс перерисовки QC
+        base = await step_cost(session, post, "frames")
+        frames = sum(1 for k, scene in zip(keys, script.get("scenes") or [])
+                     if k not in drawn and wb_keyframes.keyframe_source(scene, script) == "generated")
+        refs = references.to_draw(script, await studio.cast_members(session, script), parts_dir(post))
+        return base + studio.keyframes_redraws(frames, refs, script)
     cost = studio.estimate_cost(script)
     return cost["video"] + cost["music"]
 

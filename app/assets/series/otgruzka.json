@@ -5,7 +5,7 @@
     "dasha": {
       "name": "Даша",
       "role": "main",
-      "appearance": "23-year-old Russian woman, shoulder-length dark blonde hair with curtain bangs, light freckles, grey-green eyes, slim, small silver hoop earrings, natural minimal makeup",
+      "appearance": "23-year-old Russian woman, wavy shoulder-length chestnut-brown hair always worn loose with soft curtain bangs (never tied up in a bun or ponytail), light freckles, grey-green eyes, slim, small silver hoop earrings, natural minimal makeup",
       "personality": "Главная героиня. Ушла из банка в упаковщицы Moodelle и скрывает это от мамы. Острая на язык, упрямая, наблюдательная, придумывает простые решения в хаосе.",
       "voice": "young female voice, light alto, quick ironic delivery, warm when serious"
     },
@@ -26,7 +26,7 @@
     "leva": {
       "name": "Лёва",
       "role": "main",
-      "appearance": "21-year-old Russian man, curly light-brown hair, round thin-frame glasses, lanky, energetic, often holding a phone on a small ring light",
+      "appearance": "21-year-old Russian man, curly copper-red hair, round thin-frame glasses, clean-shaven, lanky, energetic, often holding a phone on a small ring light",
       "personality": "SMM и фотограф Moodelle. Живёт трендами, всё снимает на телефон, генерирует безумные идеи.",
       "voice": "young male tenor, excited and fast, internet slang"
     },
