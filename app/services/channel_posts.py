@@ -221,7 +221,10 @@ async def send_draft_to_admins(bot: Bot, post: ChannelPost) -> None:
         title += f" · рубрика «{RUBRICS[post.rubric][0]}»"
     for chat_id in get_settings().admin_ids:
         try:
-            await bot.send_message(chat_id, title + ":")
+            # Отчёт QC по серии на 19 сцен длиннее 4096 символов: одним сообщением Telegram его не примет,
+            # и видео не дошло бы вовсе (серия #43)
+            for part in split_message(title + ":"):
+                await bot.send_message(chat_id, part)
             try:
                 await _send_post(bot, chat_id, post)
             except ReelError as e:

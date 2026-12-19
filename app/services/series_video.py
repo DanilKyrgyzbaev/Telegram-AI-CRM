@@ -516,8 +516,18 @@ ENCODE = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "y
 SCALE = f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT},setsar=1,fps={FPS}"
 
 
+def _encode(crf: int) -> list[str]:
+    return [*ENCODE[:ENCODE.index("-crf") + 1], str(crf), *ENCODE[ENCODE.index("-crf") + 2:]]
+
+
+# Бот может отправить видео до 50 МБ: серия на 2 минуты при crf 21 весит ~48 МБ, на 2,5 — уже больше.
+# Длинные серии сжимаем сильнее (crf 24 — примерно на треть легче; Veo снимает в 720p, разницы почти не видно)
+LONG_EPISODE_SECONDS = 75
+LONG_EPISODE_CRF = 24
+
+
 def _segment_step(folder: Path, i: int, clip: Path, duration: float, segment: assembly.Segment | None,
-                  static: Path | None, title: Path | None) -> list[str]:
+                  static: Path | None, title: Path | None, encode: list[str] = ENCODE) -> list[str]:
     """Команда ffmpeg для одной сцены: масштаб, затемнения на стыках, текст поверх (PNG) и плавный звук."""
     fades, audio = [], "[0:a]aresample=48000"
     if segment is not None and duration > 4 * assembly.FADE:
@@ -538,7 +548,7 @@ def _segment_step(folder: Path, i: int, clip: Path, duration: float, segment: as
     graph.append(f"[{last}]{','.join([*fades, 'format=yuv420p'])}[vout]")
     graph.append(f"{audio}[aout]")
     return ["ffmpeg", "-y", "-loglevel", "error", *inputs, "-filter_complex", ";".join(graph),
-            "-map", "[vout]", "-map", "[aout]", "-t", f"{duration:.3f}", *ENCODE, str(folder / f"seg{i}.mp4")]
+            "-map", "[vout]", "-map", "[aout]", "-t", f"{duration:.3f}", *encode, str(folder / f"seg{i}.mp4")]
 
 
 def _ffmpeg_steps(folder: Path, clips: list[Path], output: Path, durations: list[float] | None = None,
@@ -548,6 +558,8 @@ def _ffmpeg_steps(folder: Path, clips: list[Path], output: Path, durations: list
     Тексты (субтитры, титр, плашка) — PNG от assembly, их файлы пишутся в папку серии."""
     base = ["ffmpeg", "-y", "-loglevel", "error"]
     steps = []
+    total = sum(d if d and d > 0 else 8.0 for d in (durations or [8.0] * len(clips)))
+    encode = _encode(LONG_EPISODE_CRF) if total > LONG_EPISODE_SECONDS else ENCODE
     for i, clip in enumerate(clips):
         segment = segments[i] if segments and i < len(segments) else None
         static = title = None
@@ -559,12 +571,12 @@ def _ffmpeg_steps(folder: Path, clips: list[Path], output: Path, durations: list
                 title = folder / f"seg{i}-title.png"
                 title.write_bytes(png)
         duration = durations[i] if durations and i < len(durations) and durations[i] > 0 else 8.0
-        steps.append(_segment_step(folder, i, clip, duration, segment, static, title))
+        steps.append(_segment_step(folder, i, clip, duration, segment, static, title, encode))
     steps.append(base + [
         "-loop", "1", "-t", str(END_SECONDS), "-i", str(folder / "end.jpg"),
         # Беззвучная дорожка под финальную карточку
         "-f", "lavfi", "-t", str(END_SECONDS), "-i", "anullsrc=r=48000:cl=stereo",
-        "-vf", f"{SCALE},fade=t=in:st=0:d=0.4,format=yuv420p", "-shortest", *ENCODE,
+        "-vf", f"{SCALE},fade=t=in:st=0:d=0.4,format=yuv420p", "-shortest", *encode,
         str(folder / f"seg{len(clips)}.mp4"),
     ])
     (folder / "segments.txt").write_text("".join(f"file 'seg{i}.mp4'\n" for i in range(len(clips) + 1)))

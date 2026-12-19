@@ -108,3 +108,41 @@ def test_storyboard_albums_fit_telegram():
     assert [len(a) for a in albums(list(range(5)))] == [5]
     assert albums([]) == []
     assert sum(albums(list(range(20))), []) == list(range(20))
+
+
+def test_long_episode_is_compressed_to_fit_telegram(tmp_path):
+    from app.services import series_video
+
+    def crf(durations):
+        steps = series_video._ffmpeg_steps(tmp_path, [tmp_path / f"c{i}.mp4" for i in range(len(durations))],
+                                           tmp_path / "out.mp4", durations)
+        return {step[step.index("-crf") + 1] for step in steps if "-crf" in step}
+
+    assert crf([8.0] * 4) == {"21"}  # короткий ролик — как раньше
+    assert crf([7.0] * 18) == {"24"}  # серия на 2 минуты — сильнее, чтобы влезть в 50 МБ бота
+
+
+def test_draft_with_long_qc_report_still_reaches_owner(monkeypatch):
+    import asyncio
+    import json as _json
+
+    from app.models import ChannelPost
+    from app.services import channel_posts, studio as studio_service
+
+    sent: list[str] = []
+
+    class FakeBot:
+        async def send_message(self, chat_id, text, **_):
+            assert len(text) <= 4096, len(text)
+            sent.append(text)
+
+    async def send_post(bot, chat_id, post):
+        sent.append("VIDEO")
+
+    monkeypatch.setattr(channel_posts, "_send_post", send_post)
+    monkeypatch.setattr(channel_posts, "admin_keyboard", lambda post: None)
+    monkeypatch.setattr(channel_posts.get_settings(), "admin_ids", [1])
+    monkeypatch.setattr(studio_service, "qc_text", lambda script: "⚠️ сцена: замечание QC очень длинное. " * 200)
+    post = ChannelPost(id=43, kind="episode", script=_json.dumps({"number": 1, "title": "Первый день"}))
+    asyncio.run(channel_posts.send_draft_to_admins(FakeBot(), post))
+    assert "VIDEO" in sent and len(sent) >= 4  # отчёт частями, потом видео и кнопки
