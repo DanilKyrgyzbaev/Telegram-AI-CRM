@@ -23,6 +23,7 @@ from typing import Any, Awaitable, Callable
 from app.ai import qc
 from app.config import get_settings
 from app.services import fal, quality
+from app.services.storyboard import wears_garment
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +121,7 @@ def scene_key(script: dict[str, Any], cast: dict[str, Any], scene: dict[str, Any
     if not enabled(script):
         return []
     keys = [sheet_key(script, cast[c]) for c in scene.get("characters") or [] if c in cast and cast[c].portrait]
-    if script.get("wearer") in (scene.get("characters") or []):
+    if wears_garment(script, scene):
         keys.append(garment_key(script))
     return keys
 
@@ -134,10 +135,13 @@ def planned(script: dict[str, Any]) -> int:
 
 
 def to_draw(script: dict[str, Any], cast: dict[str, Any], parts: Path) -> int:
-    """Сколько образцов ещё не нарисовано — для сметы раскадровки."""
+    """Сколько образцов ещё не нарисовано — для сметы раскадровки. Герой без портрета тоже считается: портрет
+    нарисуется перед раскадровкой, и лист ему понадобится (в серии #43 смета не увидела 5 листов)."""
     if not enabled(script):
         return 0
-    missing = sum(1 for slug in characters(script, cast) if not sheet_path(parts, sheet_key(script, cast[slug])).exists())
+    slugs = {c for s in script.get("scenes") or [] for c in s.get("characters") or [] if c in cast}
+    missing = sum(1 for slug in slugs
+                  if not cast[slug].portrait or not sheet_path(parts, sheet_key(script, cast[slug])).exists())
     path = garment_path(script)
     return missing + (1 if path is not None and not path.exists() else 0)
 

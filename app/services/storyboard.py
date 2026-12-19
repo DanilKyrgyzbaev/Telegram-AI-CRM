@@ -17,6 +17,13 @@ from app.services import shot_recipes
 from app.services.shot_recipes import DURATIONS, FORMATS, SHOTS, RecipeError, ShotRecipe
 
 
+def wears_garment(script: dict[str, Any], scene: dict[str, Any]) -> bool:
+    """В сцене есть герой, который носит нашу вещь, и по сюжету он в ней. До переодевания (Даша в деловом костюме
+    в серии #43) — нет: тогда генератор не одевает героя в вещь, а QC не ищет её в кадре."""
+    return bool(script.get("wearer")) and script["wearer"] in (scene.get("characters") or []) \
+        and scene.get("wears_garment", True) is not False
+
+
 class StoryboardScene(BaseModel):
     """Сцена раскадровки. Поля сцены серии (место, действие, реплика…) + рецепт, назначение и текст поверх кадра."""
 

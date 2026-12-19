@@ -17,7 +17,7 @@ import logging
 from typing import Any
 
 from app.ai.studio import FILTER_RULES, GARMENT, _ask, _dump
-from app.services import shot_recipes
+from app.services import shot_recipes, storyboard
 from app.services.series_video import CastMember
 
 logger = logging.getLogger(__name__)
@@ -52,7 +52,8 @@ PROMPTS_SCHEMA = {
     "additionalProperties": False,
 }
 # Поля сцены и серии, от которых зависят промпты: изменилось что-то из них — промпт пишется заново
-SCENE_FIELDS = ("recipe", "place", "location", "action", "characters", "speaker", "line", "sound", "shot", "camera",
+SCENE_FIELDS = ("recipe", "place", "location", "action", "characters", "speaker", "line", "sound", "wears_garment",
+                "own_outfit", "shot", "camera",
                 "lighting", "duration")
 EPISODE_FIELDS = ("look", "outfit", "wearer", "costumes", "avoid")
 
@@ -97,6 +98,8 @@ async def ensure_prompts(script: dict[str, Any], cast: dict[str, CastMember]) ->
         "characters": [names.get(c, c) for c in s.get("characters") or []],
         "speaker": names.get(s.get("speaker", ""), s.get("speaker", "")), "line_length": len(s.get("line", "")),
         "sound": s.get("sound"),
+        # До переодевания герой не в нашей вещи — промпт не должен одевать его в неё
+        "wearer_in_product": storyboard.wears_garment(script, s), "wearer_own_outfit": s.get("own_outfit") or "",
         # Правила проверенного типа кадра (app/services/shot_recipes.py)
         "recipe_rules": recipe.rules if (recipe := shot_recipes.REGISTRY.get(s.get("recipe") or "")) else "",
     } for i, s in ((i, scenes[i]) for i in todo)]

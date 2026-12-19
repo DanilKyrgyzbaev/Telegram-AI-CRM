@@ -31,7 +31,7 @@ from PIL import Image
 from app.ai import qc
 from app.config import get_settings
 from app.models import ChannelPost
-from app.services import ab_variants, assembly, fal, music, quality, references, wb_keyframes
+from app.services import ab_variants, assembly, fal, music, quality, references, storyboard, wb_keyframes
 from app.services.reel_video import END_SECONDS, FPS, HEIGHT, WIDTH, ReelError, _end_card, _render_lock
 from app.services.wb_images import product_photo, product_photos
 
@@ -51,10 +51,14 @@ STILL_POINTS = (0.15, 0.5, 0.9)
 SINGLE = "One single photograph — no collage, no grid, no split panels."
 FRAME_STYLE = ("Photorealistic vertical 9:16 frame from a cinematic short TV series, 35mm lens, "
                f"realistic skin. {SINGLE} No text, no captions, no logos, no watermark.")
-VIDEO_STYLE = ("Realistic cinematic short-series style, natural movement. The clothes stay exactly "
+VIDEO_STYLE = ("Realistic cinematic short-series style, natural movement. The clothes and hairstyles stay exactly "
                "as in the image. Speech is in Russian, clear and natural, lips synced. No subtitles, no text on screen, "
                "no background music.")
-VIDEO_NEGATIVE = "subtitles, text, watermark, logo, background music, morphing faces, changing clothes"
+VIDEO_NEGATIVE = ("subtitles, text, watermark, logo, background music, morphing faces, changing clothes, "
+                  "changing hairstyle")
+HAIR_RULE = ("Hair: every character keeps exactly the same hairstyle, hair length and hair color as in their reference "
+             "image in every shot — do not tie loose hair into a bun or ponytail, do not let tied hair down, no new "
+             "haircut, unless the scene action says so.")
 # Сцена с продакт-плейсментом Moodelle (поле brand): логотип можно — только наш и только там, где задумано
 BRAND_FRAME_STYLE = ("Photorealistic vertical 9:16 frame from a cinematic short TV series, 35mm lens, "
                      f"realistic skin. {SINGLE} No captions, no watermark, no other brands; the only logo is "
@@ -206,8 +210,15 @@ class _Shoot:
         return record
 
     def wears(self, scene: dict[str, Any]) -> bool:
-        """Есть ли в сцене герой, который носит нашу вещь."""
-        return self.script.get("wearer", "") in scene["characters"]
+        """Есть ли в сцене герой, который носит нашу вещь, и одет ли он в неё по сюжету."""
+        return storyboard.wears_garment(self.script, scene)
+
+    def changed(self, scene: dict[str, Any]) -> str:
+        """Герой, который носит вещь, в кадре, но по сюжету ещё (или уже) не в ней: во что он одет. Пусто — не так."""
+        wearer = self.script.get("wearer", "")
+        if wearer in scene["characters"] and not self.wears(scene):
+            return (scene.get("own_outfit") or "").strip() or "their own everyday clothes, NOT the product garment"
+        return ""
 
     def others(self, scene: dict[str, Any]) -> dict[str, str]:
         """Костюмы остальных героев сцены от арт-директора."""
@@ -225,6 +236,10 @@ class _Shoot:
                  if scene.get("brand") else "")
         if scene.get("props"):
             brand += f"; предметы в руках: {scene['props']}"
+        if own := self.changed(scene):
+            # Без этого QC в сценах до переодевания писал «нашей вещи нет» — ложная тревога
+            name = self.cast[self.script["wearer"]].name if self.script["wearer"] in self.cast else "герой"
+            brand += f"; по сюжету {name} в этой сцене НЕ в нашей вещи, а в: {own} — это не брак"
         return (f"план {scene.get('shot', 'medium')}; {scene.get('location') or scene.get('place', '')}; "
                 f"{scene.get('action', '')}; в кадре: {people}{brand}")
 
@@ -260,6 +275,8 @@ def _frame_key(shoot: _Shoot, scene: dict[str, Any], first: str) -> str:
     return _fingerprint(quality.image_model(shoot.mode), scene.get("place"), scene.get("location"),
                         scene.get("action"), scene.get("shot"), scene.get("lighting"), people,
                         shoot.script.get("outfit"), shoot.wears(scene), shoot.script.get("look"), shoot.others(scene),
+                        # Одежда до переодевания — только если есть: отпечатки прежних сцен не меняются
+                        *([shoot.changed(scene)] if shoot.changed(scene) else []),
                         shoot.avoid(), _prompts(scene).get("keyframe"), first,
                         # Бренд — только если есть: отпечатки прежних сцен без бренда не меняются
                         *([scene["brand"]] if scene.get("brand") else []),
@@ -304,8 +321,13 @@ def _frame_prompt(shoot: _Shoot, scene: dict[str, Any], refs: list[str], fix: st
             "must look EXACTLY like in those photos: same color, fabric, cut, length and details. If any words here "
             "contradict the product photos, follow the product photos."
         )
+    elif own := shoot.changed(scene):
+        lines.append(f"{cast[script['wearer']].name} wears: {own}. In this shot they are NOT wearing the product "
+                     "garment.")
     for slug, costume in shoot.others(scene).items():
         lines.append(f"{cast[slug].name} wears: {costume}.")
+    # Причёска плыла от кадра к кадру (серия #43: то пучок, то распущенные волосы)
+    lines.append(HAIR_RULE)
     if scene.get("brand"):
         lines.append(f"Brand placement: {scene['brand']}. The logo must match the logo image exactly.")
     if scene.get("props"):
@@ -338,8 +360,10 @@ async def _draw(shoot: _Shoot, scene: dict[str, Any], previous: bytes | None, fi
         if slug in shoot.sheets:
             # Лист персонажа: лицо, причёска, телосложение и костюм этой серии — одинаковые во всех сценах (#59)
             images.append(fal.data_uri(shoot.sheets[slug]))
+            clothes = ("but NOT these clothes in this shot (see what they wear below)"
+                       if slug == shoot.script.get("wearer") and shoot.changed(scene) else "and exactly these clothes")
             refs.append(f"image {len(images)} — {member.name}'s character sheet: the same face, ethnicity, hair, "
-                        "build and exactly these clothes")
+                        f"build {clothes}")
         elif member and member.portrait:
             images.append(fal.data_uri(member.portrait))
             refs.append(f"image {len(images)} — {member.name}'s face, ethnicity, hair and build: keep them identical")
@@ -830,7 +854,8 @@ async def render_episode(post: ChannelPost, script: dict[str, Any], cast: dict[s
     # В папке остаются только кадры и ролики этого сценария — для правок до публикации
     keep = set(frame_paths) | set(clip_paths)
     for file in folder.iterdir():
-        if file not in keep:
+        # Листы персонажей тоже остаются: без них перерисовка кадра после склейки заново платила за листы
+        if file not in keep and not file.name.startswith("sheet-"):
             file.unlink(missing_ok=True)
     _trim_report(script, shoot)
     return output
